@@ -10,6 +10,6 @@
   "scripts": {
     "start": "node src/index.js",
     "test": "node --test test/*.test.js",
-    "check": "for file in src/*.js test/*.js; do node --check \"$file\" || exit 1; done"
+    "check": "for file in src/*.js test/*.js dsh-go-plugin/lib/*.js; do node --check \"$file\" || exit 1; done"
   }
 }

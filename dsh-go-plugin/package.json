@@ -1,8 +1,8 @@
 {
   "name": "local-labs-image-proxy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
-  "description": "Native dsh-go button and panel for the local labs-image-proxy OpenAI-compatible image gateway.",
+  "description": "Native dsh-go button, panel, and agent-callable tool for the local labs-image-proxy OpenAI-compatible image gateway.",
   "type": "module",
   "main": "lib/index.js",
   "engines": {
