@@ -1,6 +1,11 @@
 import http from 'node:http';
 
-import { models as registryModels, normalizeModel, resolveModel } from './models.js';
+import {
+  DEFAULT_MODEL,
+  models as registryModels,
+  normalizeModel,
+  resolveModel,
+} from './models.js';
 import {
   HttpError,
   apiKeyMatches,
@@ -11,8 +16,7 @@ import {
   setSecurityHeaders,
 } from './http-utils.js';
 
-export const DEFAULT_MODEL = 'labs-mai-image-2.7-flash';
-export { normalizeModel };
+export { DEFAULT_MODEL, normalizeModel };
 
 export function models() {
   return registryModels();

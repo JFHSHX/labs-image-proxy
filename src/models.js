@@ -24,7 +24,7 @@ const ALIASES = new Map([
   ["mai-image-2.7", "mai-image-2-7"],
 ]);
 
-export const DEFAULT_MODEL = "labs-mai-image-2.7-flash";
+export const DEFAULT_MODEL = "labs-mai-image-2.7";
 
 export function models() {
   return MODEL_LIST.map(({ upstreamId: _upstreamId, ...model }) => ({ ...model }));

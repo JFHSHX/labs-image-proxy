@@ -58,13 +58,13 @@ npm run check
 
 | 对外模型 | Labs 上游 ID |
 |---|---|
-| `labs-mai-image-2.7-flash`（默认） | `mai-image-2-7-flash` |
-| `labs-mai-image-2.7` | `mai-image-2-7` |
+| `labs-mai-image-2.7`（默认） | `mai-image-2-7` |
+| `labs-mai-image-2.7-flash` | `mai-image-2-7-flash` |
 
 文生图示例：
 
 ```bash
-node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"labs-mai-image-2.7-flash",prompt:"A tiny orange cat sleeping on a wooden desk",n:1,size:"1024x1024",response_format:"b64_json"})}).then(r=>r.text()).then(console.log)'
+node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({prompt:"A tiny orange cat sleeping on a wooden desk",n:1,size:"1024x1024",response_format:"b64_json"})}).then(r=>r.text()).then(console.log)'
 ```
 
 编辑接口支持 multipart 的 `image`、重复 `image`、`image[]`，以及 JSON 的 data URL / Base64 `image` 字符串或数组。参考图限 JPEG、PNG、WebP，最多 4 张。
