@@ -1,0 +1,4 @@
+- insert:
+    - id: local-labs-image-proxy
+      name: local-labs-image-proxy
+      config: {}

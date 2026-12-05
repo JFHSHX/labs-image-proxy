@@ -1,0 +1,58 @@
+{
+  "name": "local-labs-image-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native dsh-go button and panel for the local labs-image-proxy OpenAI-compatible image gateway.",
+  "type": "module",
+  "main": "lib/index.js",
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "Labs 出图",
+      "en": "Labs Image"
+    },
+    "icon": "image",
+    "wants": ["draft"],
+    "assets": "assets",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "labs-generate",
+          "label": {
+            "zh": "出图",
+            "en": "Draw"
+          },
+          "icon": "generate-image"
+        }
+      ],
+      "composer.strip": [
+        {
+          "id": "labs-panel-strip",
+          "icon": "image",
+          "text": "Labs 出图",
+          "panel": "labs-panel"
+        }
+      ],
+      "panels": [
+        {
+          "id": "labs-panel",
+          "title": {
+            "zh": "Labs 出图",
+            "en": "Labs Image"
+          },
+          "icon": "image",
+          "placement": ["session.tab", "features"]
+        }
+      ]
+    }
+  }
+}
