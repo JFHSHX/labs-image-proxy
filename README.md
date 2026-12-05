@@ -1,0 +1,102 @@
+# labs-image-proxy
+
+把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API。独立项目，不依赖或修改 `bing-image-proxy`。
+
+- Node.js 22+，原生 ESM，零 npm 运行时依赖。
+- 文生图、最多 4 张参考图的图生图。
+- URL / `b64_json` 输出，可选本地 Bearer 鉴权。
+- 默认仅监听 `127.0.0.1:8789`，不使用无头浏览器。
+
+> **登录要求（已实测）**：Labs 图像生成需要有效登录态。匿名创建会话返回 HTTP 401，公开配置里的 `viewer.canCall=true` 不代表匿名生成权限。
+>
+> **验证状态**：2026-12-05 已用配置的登录 Cookie 完成真实生成，并成功通过分享链接下载到 1024×1024 PNG。详见 [协议记录](docs/upstream-protocol.md)。
+
+## 配置
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+在浏览器打开并登录 MAI Labs，完成可能出现的年龄、条款和图片上传确认。然后从开发者工具中复制 **labs.microsoft.ai 请求的完整 Cookie 请求头**，写入：
+
+```dotenv
+LABS_COOKIE=在这里填入完整Cookie
+```
+
+Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享给第三方；本项目也不会将它写入记忆。Cookie 失效后更新 `.env` 并重启。
+
+其他环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `ADDR` / `PORT` | `127.0.0.1` / `8789` | 本地监听地址 |
+| `LABS_BASE_URL` | `https://labs.microsoft.ai` | 上游地址，测试时可指向假服务 |
+| `LABS_TIMEOUT` | `300000` | 单次上游请求超时，毫秒 |
+| `PROXY_API_KEY` | 空 | 设置后，API 请求需 `Authorization: Bearer <key>` |
+
+## 启动与检查
+
+```bash
+./start.sh
+# 或 npm start
+
+npm test
+npm run check
+```
+
+## API
+
+| 端点 | 说明 |
+|---|---|
+| `GET /healthz` | 服务状态及是否已配置 Cookie，不验证 Cookie 是否有效 |
+| `GET /v1/models` | OpenAI 模型列表 |
+| `POST /v1/images/generations` | 文生图 |
+| `POST /v1/images/edits` | 图生图，multipart 或 JSON |
+
+公开模型：
+
+| 对外模型 | Labs 上游 ID |
+|---|---|
+| `labs-mai-image-2.7-flash`（默认） | `mai-image-2-7-flash` |
+| `labs-mai-image-2.7` | `mai-image-2-7` |
+
+文生图示例：
+
+```bash
+node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"labs-mai-image-2.7-flash",prompt:"A tiny orange cat sleeping on a wooden desk",n:1,size:"1024x1024",response_format:"b64_json"})}).then(r=>r.text()).then(console.log)'
+```
+
+编辑接口支持 multipart 的 `image`、重复 `image`、`image[]`，以及 JSON 的 data URL / Base64 `image` 字符串或数组。参考图限 JPEG、PNG、WebP，最多 4 张。
+
+尺寸映射：`16:9`、`4:3`、`1:1`、`3:4`、`9:16`，以及对应的常见 OpenAI 像素尺寸。客户端把比例作为 `aspectRatio` 发给上游。2026-12-05 实测 `1024x1024` 生成了 1024×1024 PNG；其他比例的最终像素仍需继续实测。
+
+`n` 为 1–4，表示从同一次 Labs 任务返回的图片中取前 N 张；不会为凑数量重复生成或绕过额度。
+
+### 为什么返回分享链接
+
+当前登录态下，Labs 的私有 artifact 地址 `/api/artifacts/...` 对 API 请求返回 403。客户端因此对每张返回图片调用一次 `POST /api/share`，再用 `GET /api/share/<id>` 读取 `/api/shared-artifacts/...` 地址。所以本代理返回的图片 URL 是**分享制品地址**，知道链接即可访问，不要把返回 URL 当作私密内容。
+
+调用一张 `n=1` 的图片时，实际上游依次为：
+
+1. `conversations.create`
+2. `conversations.addPromptAndInitResponse`
+3. `/api/chat/stream`
+4. `/api/share`
+5. `/api/share/<id>`
+6. 下载 `/api/shared-artifacts/...`
+
+## 错误与安全
+
+- 未配置或 Cookie 失效：401 `authentication_required`。
+- 登录外的法律、年龄或图片同意步骤：403 `labs_access_forbidden`，请在浏览器完成后重试。
+- 原始 artifact 下载返回 403 时，若分享创建或分享详情也失败，会返回明确的 `share` 阶段错误。
+- 上游限流：429 `rate_limited`，保留可用的 `Retry-After`。
+- 不会自动登录，不绕过验证码、年龄门、法律确认或限流。
+- Cookie 只发往 Labs 基础源；跨源图片下载不会携带 Cookie。
+- 请求体限 20 MiB，图片下载限 25 MiB，并检查图片类型、重定向和明显的私网地址。
+- Labs 是实验性预览服务，网页协议可能随时改变。不要把代理公开暴露到公网。
+
+## 范围
+
+本项目当前只提供独立反代，不包含 DSH 接入、守护插件或 GitHub 发布。

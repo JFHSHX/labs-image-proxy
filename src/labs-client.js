@@ -1,0 +1,441 @@
+import { randomBytes } from 'node:crypto';
+
+import { ipv4Fetch } from './http-ipv4.js';
+
+import { canonicalModel, resolveModel } from './models.js';
+
+const DEFAULT_BASE_URL = 'https://labs.microsoft.ai';
+const DEFAULT_TIMEOUT = 300_000;
+const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+export class LabsError extends Error {
+  constructor(status, code, message, options = {}) {
+    super(message, options.cause ? { cause: options.cause } : undefined);
+    this.name = 'LabsError';
+    this.status = status;
+    this.code = code;
+    this.type = options.type ?? (status === 401 ? 'authentication_error'
+      : status === 429 ? 'rate_limit_error'
+        : status === 400 ? 'invalid_request_error' : 'upstream_error');
+    this.headers = options.headers ?? {};
+  }
+}
+
+function traceparent() {
+  return '00-' + randomBytes(16).toString('hex') + '-' + randomBytes(8).toString('hex') + '-01';
+}
+
+function cleanText(value, fallback = '') {
+  const text = String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  return text ? text.slice(0, 500) : fallback;
+}
+
+function responseMessage(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (typeof payload.error === 'string') return cleanText(payload.error);
+  if (payload.error && typeof payload.error === 'object') {
+    return cleanText(payload.error.message || payload.error.code);
+  }
+  return cleanText(payload.message || payload.detail || payload.code);
+}
+
+function mapHttpError(response, payload, stage) {
+  const detail = responseMessage(payload);
+  const suffix = detail ? ': ' + detail : '';
+  if (response.status === 401) {
+    return new LabsError(401, 'authentication_required',
+      'MAI Labs requires a valid signed-in cookie. Update LABS_COOKIE' + suffix,
+      { headers: { 'WWW-Authenticate': 'Cookie realm="labs.microsoft.ai"' } });
+  }
+  if (response.status === 403) {
+    return new LabsError(403, 'labs_access_forbidden',
+      'MAI Labs rejected the session. Open Labs in a browser and complete sign-in, legal/age, or image-consent steps' + suffix);
+  }
+  if (response.status === 429) {
+    const retryAfter = response.headers.get('retry-after');
+    return new LabsError(429, 'rate_limited', 'MAI Labs rate limit reached' + suffix, {
+      headers: retryAfter && /^\d+$/.test(retryAfter) ? { 'retry-after': retryAfter } : {},
+    });
+  }
+  if (response.status === 408 || response.status === 504) {
+    return new LabsError(504, 'generation_timeout', 'MAI Labs timed out during ' + stage + suffix);
+  }
+  return new LabsError(response.status >= 500 ? 502 : response.status,
+    'labs_upstream_error', 'MAI Labs ' + stage + ' failed with HTTP ' + response.status + suffix);
+}
+
+function unwrapTrpc(payload) {
+  const envelope = Array.isArray(payload) ? payload[0] : payload?.[0] ?? payload;
+  if (!envelope || typeof envelope !== 'object') {
+    throw new LabsError(502, 'invalid_trpc_response', 'MAI Labs returned an invalid tRPC envelope');
+  }
+  if (envelope.error) {
+    const nested = envelope.error.json ?? envelope.error;
+    const message = responseMessage(nested) || 'MAI Labs tRPC request failed';
+    const status = Number(nested?.data?.httpStatus ?? nested?.status ?? 502);
+    throw new LabsError(status === 401 ? 401 : status === 403 ? 403 : status === 429 ? 429 : 502,
+      status === 401 ? 'authentication_required' : status === 429 ? 'rate_limited' : 'labs_trpc_error', message);
+  }
+  let data = envelope.result?.data ?? envelope.result ?? envelope.data ?? envelope;
+  if (data && typeof data === 'object' && data.json && typeof data.json === 'object') data = data.json;
+  return data;
+}
+
+function sniffImage(bytes) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+      && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif';
+  return '';
+}
+
+export function resolveAspectRatio(size) {
+  if (size === undefined || size === null || size === '' || size === 'auto') return undefined;
+  const value = String(size).trim().toLowerCase();
+  if (['16:9', '1792x1024', '1536x1024', '1344x768'].includes(value)) return '16:9';
+  if (['4:3', '1152x864'].includes(value)) return '4:3';
+  if (['1:1', '1024x1024'].includes(value)) return '1:1';
+  if (['3:4', '864x1152'].includes(value)) return '3:4';
+  if (['9:16', '1024x1792', '1024x1536', '768x1344'].includes(value)) return '9:16';
+  throw new LabsError(400, 'invalid_size',
+    'Unsupported size. Use 16:9, 4:3, 1:1, 3:4, 9:16, or a matching OpenAI pixel size.');
+}
+
+function validateImage(image, index) {
+  if (!image || !Buffer.isBuffer(image.bytes) || image.bytes.length === 0) {
+    throw new LabsError(400, 'invalid_image', 'Reference image ' + (index + 1) + ' has no bytes');
+  }
+  const detected = sniffImage(image.bytes);
+  const declared = String(image.contentType || '').split(';', 1)[0].toLowerCase();
+  const contentType = IMAGE_TYPES.has(detected) ? detected : declared;
+  if (!IMAGE_TYPES.has(contentType)) {
+    throw new LabsError(400, 'invalid_image_type',
+      'Reference images must be JPEG, PNG, or WebP');
+  }
+  return {
+    imageBase64: image.bytes.toString('base64'),
+    imageMimeType: contentType,
+    imageFileName: cleanText(image.filename, 'reference-' + (index + 1) + '.' + contentType.split('/')[1])
+      .replace(/[\\/]/g, '_'),
+  };
+}
+
+export class LabsClient {
+  constructor(options = {}) {
+    this.cookie = String(options.cookie ?? '').trim();
+    if (/[\r\n]/.test(this.cookie)) throw new TypeError('LABS_COOKIE must not contain newlines');
+    this.baseURL = new URL(options.baseURL || DEFAULT_BASE_URL);
+    if (!['http:', 'https:'].includes(this.baseURL.protocol)) throw new TypeError('LABS_BASE_URL must use HTTP(S)');
+    this.baseURL.pathname = this.baseURL.pathname.replace(/\/+$/, '') || '/';
+    this.timeout = options.timeout === undefined ? DEFAULT_TIMEOUT : Number(options.timeout);
+    if (!Number.isSafeInteger(this.timeout) || this.timeout <= 0) throw new TypeError('timeout must be positive milliseconds');
+    this.fetchImpl = options.fetchImpl ?? ipv4Fetch;
+    this.jar = new Map();
+    for (const part of this.cookie.split(';')) {
+      const at = part.indexOf('=');
+      if (at > 0) this.jar.set(part.slice(0, at).trim(), part.slice(at + 1).trim());
+    }
+  }
+
+  authenticated() {
+    return this.cookie.length > 0;
+  }
+
+  cookieHeader() {
+    return [...this.jar.entries()].map(([name, value]) => name + '=' + value).join('; ');
+  }
+
+  captureCookies(response, origin) {
+    if (origin !== this.baseURL.origin) return;
+    const values = typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : [response.headers.get('set-cookie')].filter(Boolean);
+    for (const line of values) {
+      const pair = line.split(';', 1)[0];
+      const at = pair.indexOf('=');
+      if (at > 0) this.jar.set(pair.slice(0, at).trim(), pair.slice(at + 1).trim());
+    }
+  }
+
+  async request(input, options = {}, settings = {}) {
+    let url = new URL(input, this.baseURL);
+    let method = options.method || 'GET';
+    let body = options.body;
+    const maxRedirects = settings.download ? 5 : 3;
+
+    for (let redirects = 0; ; redirects++) {
+      if (!['http:', 'https:'].includes(url.protocol)) {
+        throw new LabsError(502, 'invalid_image_url', 'Only HTTP(S) URLs are supported');
+      }
+      if (!settings.download && url.origin !== this.baseURL.origin) {
+        throw new LabsError(401, 'authentication_required', 'MAI Labs redirected the API request off-site; sign in again');
+      }
+      if (settings.download && url.protocol !== 'https:' && url.origin !== this.baseURL.origin) {
+        throw new LabsError(502, 'invalid_image_url', 'External image URLs must use HTTPS');
+      }
+      if (settings.download && url.origin !== this.baseURL.origin
+          && /^(localhost|127\.|0\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url.hostname)) {
+        throw new LabsError(502, 'invalid_image_url', 'Image URL points to a private or local address');
+      }
+
+      const headers = new Headers(options.headers || {});
+      headers.set('user-agent', 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
+      headers.set('accept-language', 'zh-CN,zh;q=0.9,en;q=0.8');
+      if (url.origin === this.baseURL.origin) {
+        headers.set('origin', this.baseURL.origin);
+        headers.set('referer', this.baseURL.origin + '/');
+        headers.set('x-requested-with', 'XMLHttpRequest');
+        headers.set('sec-fetch-site', 'same-origin');
+        headers.set('sec-fetch-mode', 'cors');
+        headers.set('sec-fetch-dest', 'empty');
+      }
+      if (url.origin === this.baseURL.origin && this.cookieHeader()) headers.set('cookie', this.cookieHeader());
+      else headers.delete('cookie');
+
+      let response;
+      try {
+        response = await this.fetchImpl(url, {
+          method,
+          headers,
+          body,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.timeout),
+        });
+      } catch (error) {
+        const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+        throw new LabsError(timedOut ? 504 : 502, timedOut ? 'generation_timeout' : 'labs_network_error',
+          timedOut ? 'MAI Labs request timed out' : 'Could not reach MAI Labs: ' + cleanText(error?.message), { cause: error });
+      }
+      this.captureCookies(response, url.origin);
+
+      if (![301, 302, 303, 307, 308].includes(response.status)) return { response, url };
+      const location = response.headers.get('location');
+      if (!location || redirects >= maxRedirects) {
+        throw new LabsError(401, 'authentication_required', 'MAI Labs returned an unresolved redirect; sign in again');
+      }
+      const next = new URL(location, url);
+      if (next.origin !== this.baseURL.origin && !settings.download) {
+        throw new LabsError(401, 'authentication_required', 'MAI Labs redirected to a login or external page');
+      }
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
+        method = 'GET';
+        body = undefined;
+        headers.delete('content-type');
+      }
+      url = next;
+    }
+  }
+
+  async trpcGet(procedure, input) {
+    const query = input === undefined ? '' : '?input=' + encodeURIComponent(JSON.stringify(input));
+    const { response } = await this.request('/api/trpc/' + procedure + query, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+    });
+    const text = await response.text();
+    let payload;
+    if (text) {
+      try { payload = JSON.parse(text); } catch { /* mapped below */ }
+    }
+    if (!response.ok) throw mapHttpError(response, payload, procedure);
+    if (payload === undefined) throw new LabsError(502, 'invalid_trpc_response', 'MAI Labs returned non-JSON tRPC data');
+    return unwrapTrpc(payload);
+  }
+
+  async trpc(procedure, input) {
+    const { response } = await this.request('/api/trpc/' + procedure + '?batch=1', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ 0: input }),
+    });
+    const text = await response.text();
+    let payload;
+    if (text) {
+      try { payload = JSON.parse(text); } catch { /* mapped below */ }
+    }
+    if (!response.ok) throw mapHttpError(response, payload, procedure);
+    if (payload === undefined) throw new LabsError(502, 'invalid_trpc_response', 'MAI Labs returned non-JSON tRPC data');
+    return unwrapTrpc(payload);
+  }
+
+  async shareImage(modelMessageId, imageIndex) {
+    const create = await this.request('/api/share', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ modelMessageId, imageIndex }),
+    });
+    const createText = await create.response.text();
+    let createPayload;
+    if (createText) {
+      try { createPayload = JSON.parse(createText); } catch { /* mapped below */ }
+    }
+    if (!create.response.ok) throw mapHttpError(create.response, createPayload, 'share creation');
+    if (createPayload === undefined) throw new LabsError(502, 'invalid_share_response', 'MAI Labs returned non-JSON share data');
+    const shareId = typeof createPayload.id === 'string' ? createPayload.id : createPayload.share?.id;
+    if (typeof shareId !== 'string' || !shareId) {
+      throw new LabsError(502, 'invalid_share_response', 'MAI Labs did not return a share id');
+    }
+
+    const detail = await this.request('/api/share/' + shareId, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+    });
+    const detailText = await detail.response.text();
+    let detailPayload;
+    if (detailText) {
+      try { detailPayload = JSON.parse(detailText); } catch { /* mapped below */ }
+    }
+    if (!detail.response.ok) throw mapHttpError(detail.response, detailPayload, 'share image lookup');
+    if (detailPayload === undefined) throw new LabsError(502, 'invalid_share_response', 'MAI Labs returned non-JSON share data');
+    const message = Array.isArray(detailPayload?.messages)
+      ? detailPayload.messages.find((item) => item?.primaryArtifact?.url)
+      : null;
+    const relative = message?.primaryArtifact?.url;
+    if (typeof relative !== 'string' || !relative) {
+      throw new LabsError(502, 'invalid_share_response', 'MAI Labs share did not include an image artifact');
+    }
+    return new URL(relative, this.baseURL).href;
+  }
+
+  async generate({ prompt, model, n = 1, size, images = [] }) {
+    if (!this.authenticated()) {
+      throw new LabsError(401, 'authentication_required',
+        'MAI Labs requires sign-in. Set LABS_COOKIE from an authenticated labs.microsoft.ai browser session.');
+    }
+    const text = String(prompt ?? '').trim();
+    if (!text) throw new LabsError(400, 'invalid_prompt', 'prompt must not be empty');
+    if ([...text].length > 32_000) throw new LabsError(400, 'invalid_prompt', 'prompt exceeds 32000 characters');
+    if (!Number.isInteger(n) || n < 1 || n > 4) throw new LabsError(400, 'invalid_n', 'n must be from 1 to 4');
+    if (!Array.isArray(images) || images.length > 4) throw new LabsError(400, 'invalid_image_count', 'Use at most 4 reference images');
+
+    const upstreamModel = resolveModel(model);
+    const aspectRatio = resolveAspectRatio(size);
+    const title = [...text].slice(0, 80).join('');
+    const created = await this.trpc('conversations.create', { title, modelId: upstreamModel });
+    const conversationId = created?.id ?? created?.conversation?.id;
+    if (typeof conversationId !== 'string' || !conversationId) {
+      throw new LabsError(502, 'invalid_conversation_response', 'MAI Labs did not return a conversation id');
+    }
+
+    const editing = images.length > 0;
+    const initInput = {
+      conversationId,
+      text,
+      modelId: upstreamModel,
+      lastMessageId: null,
+      ...(editing ? { images: images.map(validateImage) } : {}),
+    };
+    const initialized = await this.trpc(
+      editing ? 'conversations.addImagePromptAndInitResponse' : 'conversations.addPromptAndInitResponse',
+      initInput,
+    );
+    const pendingModelMessageId = initialized?.modelMessage?.id;
+    if (typeof pendingModelMessageId !== 'string' || !pendingModelMessageId) {
+      throw new LabsError(502, 'invalid_message_response', 'MAI Labs did not return a pending model message id');
+    }
+
+    const streamBody = {
+      conversationId,
+      modelId: upstreamModel,
+      pendingModelMessageId,
+      ...(editing ? {} : { generateImage: true, isFirstMessage: true }),
+      ...(aspectRatio ? { aspectRatio } : {}),
+      userLocation: { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' },
+    };
+    const { response } = await this.request('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream', traceparent: traceparent() },
+      body: JSON.stringify(streamBody),
+    });
+    if (!response.ok) {
+      const textBody = await response.text();
+      let payload;
+      try { payload = JSON.parse(textBody); } catch { payload = { error: cleanText(textBody) }; }
+      throw mapHttpError(response, payload, 'image generation');
+    }
+    if (!response.body) throw new LabsError(502, 'empty_stream', 'MAI Labs returned an empty response stream');
+
+    const imagesFound = [];
+    const seen = new Set();
+    let requestId = response.headers.get('x-request-id') || undefined;
+    let buffer = '';
+    const decoder = new TextDecoder();
+    let finished = false;
+
+    const consume = (line) => {
+      const trimmed = line.trimEnd();
+      if (!/^data:/i.test(trimmed)) return;
+      const data = trimmed.slice(5).trimStart();
+      if (!data) return;
+      if (data === '[DONE]') { finished = true; return; }
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      if (event.error) {
+        const status = Number(event.status || 502);
+        throw new LabsError(status === 401 ? 401 : status === 403 ? 403 : status === 429 ? 429 : 502,
+          event.code || 'labs_stream_error', responseMessage(event) || 'MAI Labs stream returned an error');
+      }
+      requestId ||= event.requestId || event.request_id || event.latestRequestId || undefined;
+      for (const image of Array.isArray(event.images) ? event.images : []) {
+        const candidate = typeof image === 'string'
+          ? image
+          : typeof image?.image_url === 'string'
+            ? image.image_url
+            : image?.image_url?.url ?? image?.url;
+        if (typeof candidate !== 'string' || !candidate || seen.has(candidate)) continue;
+        seen.add(candidate);
+        imagesFound.push({ url: new URL(candidate, this.baseURL).href });
+      }
+    };
+
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) consume(line);
+    }
+    buffer += decoder.decode();
+    if (buffer) consume(buffer);
+    if (!imagesFound.length) {
+      throw new LabsError(502, finished ? 'no_images_returned' : 'incomplete_stream',
+        finished ? 'MAI Labs completed without returning an image' : 'MAI Labs stream ended without an image');
+    }
+    const selected = imagesFound.slice(0, n);
+    const sharedImages = [];
+    for (let index = 0; index < selected.length; index += 1) {
+      sharedImages.push({ url: await this.shareImage(pendingModelMessageId, index) });
+    }
+    return {
+      images: sharedImages,
+      model: canonicalModel(upstreamModel),
+      ...(requestId ? { requestId } : {}),
+    };
+  }
+
+  async download(value) {
+    if (typeof value !== 'string' || !value) throw new LabsError(502, 'invalid_image_url', 'Image URL is empty');
+    if (value.startsWith('data:')) {
+      const match = /^data:(image\/[a-z0-9.+-]+)?;base64,([a-z0-9+/=\s]+)$/i.exec(value);
+      if (!match) throw new LabsError(502, 'invalid_image_url', 'Unsupported image data URL');
+      const bytes = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
+      return { bytes, contentType: match[1] || sniffImage(bytes) || 'image/png' };
+    }
+    const { response } = await this.request(value, { headers: { accept: 'image/avif,image/webp,image/png,image/jpeg,*/*' } }, { download: true });
+    if (!response.ok) {
+      const payload = { error: cleanText(await response.text()) };
+      throw mapHttpError(response, payload, 'image download');
+    }
+    const length = Number(response.headers.get('content-length') || 0);
+    if (length > MAX_DOWNLOAD_BYTES) throw new LabsError(502, 'image_too_large', 'Generated image exceeds 25 MiB');
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length === 0 || bytes.length > MAX_DOWNLOAD_BYTES) throw new LabsError(502, 'image_too_large', 'Generated image is empty or exceeds 25 MiB');
+    const detected = sniffImage(bytes);
+    const declared = String(response.headers.get('content-type') || '').split(';', 1)[0].toLowerCase();
+    if (!declared.startsWith('image/') && !detected) {
+      throw new LabsError(502, 'invalid_image_content', 'Image endpoint did not return image data');
+    }
+    return { bytes, contentType: detected || declared };
+  }
+}

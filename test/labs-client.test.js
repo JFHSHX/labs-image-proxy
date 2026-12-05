@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { LabsClient, LabsError } from '../src/labs-client.js';
+import { PNG_BYTES, TEST_COOKIE, sendJson, startFakeLabs, trpcData } from './helpers.js';
+
+test('LabsClient creates a conversation, streams and returns shared artifacts', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: async ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"images":[{"image_url":{"url":"/api/artifacts/private/a.png"}}]}\r\n');
+      setTimeout(() => {
+        res.write('data: {"images":[{"image_url":{"url":"/api/artifacts/private/a.png"}},{"image_url":"/api/artifacts/private/b.png"}]}\r\ndata: [DONE]\r\n');
+        res.end();
+      }, 10).unref?.();
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const result = await client.generate({
+    prompt: 'draw test',
+    model: 'labs-mai-image-2.7-flash',
+    n: 2,
+    size: '1024x1024',
+    images: [],
+  });
+
+  assert.equal(result.model, 'labs-mai-image-2.7-flash');
+  assert.deepEqual(result.images.map((item) => item.url), [
+    'http://127.0.0.1:' + upstream.server.address().port + '/api/shared-artifacts/share-0/1',
+    'http://127.0.0.1:' + upstream.server.address().port + '/api/shared-artifacts/share-1/1',
+  ]);
+
+  const create = upstream.requests.find((item) => item.path === '/api/trpc/conversations.create');
+  assert.equal(create.method, 'POST');
+  assert.deepEqual(create.json, { 0: { title: 'draw test', modelId: 'mai-image-2-7-flash' } });
+  assert.match(create.headers.cookie, /session=offline-test-cookie/);
+  assert.equal(create.headers.origin, upstream.origin);
+  assert.equal(create.headers.referer, upstream.origin + '/');
+  assert.equal(create.headers['x-requested-with'], 'XMLHttpRequest');
+
+  const init = upstream.requests.find((item) => item.path.endsWith('/conversations.addPromptAndInitResponse'));
+  assert.deepEqual(init.json, {
+    0: {
+      conversationId: 'conversation-offline',
+      text: 'draw test',
+      modelId: 'mai-image-2-7-flash',
+      lastMessageId: null,
+    },
+  });
+
+  const stream = upstream.requests.find((item) => item.path === '/api/chat/stream');
+  assert.equal(stream.json.generateImage, true);
+  assert.equal(stream.json.aspectRatio, '1:1');
+  assert.equal(stream.json.pendingModelMessageId, 'pending-offline');
+  assert.equal(typeof stream.json.userLocation.timezone, 'string');
+  assert.match(stream.headers.traceparent, /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+
+  const shareZero = upstream.requests.find((item) => item.path === '/api/share' && item.json.imageIndex === 0);
+  const shareOne = upstream.requests.find((item) => item.path === '/api/share' && item.json.imageIndex === 1);
+  assert.equal(shareZero.json.modelMessageId, 'pending-offline');
+  assert.equal(shareOne.json.modelMessageId, 'pending-offline');
+});
+
+test('LabsClient sends reference images to the image edit endpoint', async (t) => {
+  const upstream = await startFakeLabs(t);
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  await client.generate({
+    prompt: 'edit test',
+    images: [{ bytes: PNG_BYTES, contentType: 'image/png', filename: 'reference.png' }],
+    n: 1,
+    size: '1792x1024',
+  });
+
+  const init = upstream.requests.find((item) => item.path.endsWith('/conversations.addImagePromptAndInitResponse'));
+  assert.deepEqual(init.json[0].images, [
+    {
+      imageBase64: PNG_BYTES.toString('base64'),
+      imageMimeType: 'image/png',
+      imageFileName: 'reference.png',
+    },
+  ]);
+  const stream = upstream.requests.find((item) => item.path === '/api/chat/stream');
+  assert.equal(stream.json.generateImage, undefined);
+  assert.equal(stream.json.aspectRatio, '16:9');
+});
+
+test('LabsClient requires a configured cookie', async (t) => {
+  const upstream = await startFakeLabs(t);
+  const client = new LabsClient({ baseURL: upstream.origin, timeout: 5000 });
+  await assert.rejects(client.generate({ prompt: 'x' }), (error) => {
+    assert.ok(error instanceof LabsError);
+    assert.equal(error.status, 401);
+    assert.equal(error.code, 'authentication_required');
+    return true;
+  });
+});
+
+test('LabsClient maps upstream auth and rate errors', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    create: ({ res }) => sendJson(res, 403, { error: { message: 'complete consent' } }),
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  await assert.rejects(client.generate({ prompt: 'x' }), (error) => {
+    assert.equal(error.status, 403);
+    assert.equal(error.code, 'labs_access_forbidden');
+    return true;
+  });
+
+  const limited = await startFakeLabs(t, {
+    share: ({ res }) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '7' });
+      res.end(JSON.stringify({ error: 'slow down' }));
+    },
+  });
+  const limitedClient = new LabsClient({ cookie: TEST_COOKIE, baseURL: limited.origin, timeout: 5000 });
+  await assert.rejects(limitedClient.generate({ prompt: 'x' }), (error) => {
+    assert.equal(error.status, 429);
+    assert.equal(error.code, 'rate_limited');
+    assert.equal(error.headers['retry-after'], '7');
+    return true;
+  });
+});
+
+test('LabsClient rejects streams that end without images', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: [DONE]\r\n');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  await assert.rejects(client.generate({ prompt: 'x' }), (error) => {
+    assert.equal(error.status, 502);
+    assert.equal(error.code, 'no_images_returned');
+    return true;
+  });
+});
+
+test('LabsClient rejects non-image artifact downloads', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    artifact: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html>not image</html>');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  await assert.rejects(client.download(upstream.origin + '/api/shared-artifacts/share/1'), (error) => {
+    assert.equal(error.status, 502);
+    assert.equal(error.code, 'invalid_image_content');
+    return true;
+  });
+});
+
+test('LabsClient resolves alias and rejects unknown models', async () => {
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: 'http://127.0.0.1:9', timeout: 5000 });
+  await assert.rejects(client.generate({ prompt: 'x', model: 'nope' }), (error) => {
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'invalid_model');
+    return true;
+  });
+});
+
+test('LabsClient trpcGet unwraps data', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    fallback: ({ res, url }) => {
+      assert.equal(url.pathname, '/api/trpc/example.get');
+      sendJson(res, 200, trpcData({ ok: true }));
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const data = await client.trpcGet('example.get', { id: 1 });
+  assert.deepEqual(data, { ok: true });
+});

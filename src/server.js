@@ -1,0 +1,430 @@
+import http from 'node:http';
+
+import { models as registryModels, normalizeModel, resolveModel } from './models.js';
+import {
+  HttpError,
+  apiKeyMatches,
+  readJsonObject,
+  readMultipart,
+  sendError,
+  sendJson,
+  setSecurityHeaders,
+} from './http-utils.js';
+
+export const DEFAULT_MODEL = 'labs-mai-image-2.7-flash';
+export { normalizeModel };
+
+export function models() {
+  return registryModels();
+}
+
+function badRequest(message, param, code = 'invalid_parameter') {
+  return new HttpError(400, message, { param, code });
+}
+
+function selectedModel(value) {
+  const candidate = value === undefined ? DEFAULT_MODEL : value;
+  if (typeof candidate !== 'string' || candidate.trim() === '') {
+    throw badRequest('model must be a non-empty string', 'model');
+  }
+
+  let resolved;
+  try {
+    resolved = resolveModel(candidate);
+  } catch (error) {
+    throw badRequest('Unknown or unsupported model', 'model', 'invalid_model');
+  }
+  const model = typeof resolved === 'string' ? resolved : resolved?.id;
+  if (typeof model !== 'string' || model.length === 0) {
+    throw badRequest('Unknown or unsupported model', 'model', 'invalid_model');
+  }
+  return model;
+}
+
+function commonParameters(input, multipart = false) {
+  if (typeof input.prompt !== 'string' || input.prompt.trim() === '') {
+    throw badRequest('prompt is required and must be a non-empty string', 'prompt', 'missing_prompt');
+  }
+
+  let n = 1;
+  if (input.n !== undefined) {
+    if (multipart) {
+      if (typeof input.n !== 'string' || !/^[1-4]$/.test(input.n)) {
+        throw badRequest('n must be an integer from 1 to 4', 'n');
+      }
+      n = Number(input.n);
+    } else {
+      if (!Number.isInteger(input.n) || input.n < 1 || input.n > 4) {
+        throw badRequest('n must be an integer from 1 to 4', 'n');
+      }
+      n = input.n;
+    }
+  }
+
+  let size;
+  if (input.size !== undefined) {
+    if (typeof input.size !== 'string' || input.size.trim() === '') {
+      throw badRequest('size must be a non-empty string', 'size');
+    }
+    size = input.size.trim();
+  }
+
+  const responseFormat = input.response_format === undefined ? 'url' : input.response_format;
+  if (responseFormat !== 'url' && responseFormat !== 'b64_json') {
+    throw badRequest('response_format must be either url or b64_json', 'response_format');
+  }
+
+  return {
+    prompt: input.prompt,
+    model: selectedModel(input.model),
+    n,
+    size,
+    responseFormat,
+  };
+}
+
+function decodeBase64(value) {
+  const compact = value.replace(/[\t\n\r ]/g, '');
+  const valid = compact.length > 0
+    && compact.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact);
+  if (!valid) throw badRequest('image contains invalid base64 data', 'image', 'invalid_image');
+  return Buffer.from(compact, 'base64');
+}
+
+function percentDecodedBytes(value) {
+  const output = Buffer.alloc(Buffer.byteLength(value, 'utf8'));
+  let offset = 0;
+
+  for (let index = 0; index < value.length;) {
+    if (value[index] === '%') {
+      const hex = value.slice(index + 1, index + 3);
+      if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
+        throw badRequest('image contains an invalid data URL', 'image', 'invalid_image');
+      }
+      output[offset] = Number.parseInt(hex, 16);
+      offset += 1;
+      index += 3;
+      continue;
+    }
+
+    const character = String.fromCodePoint(value.codePointAt(index));
+    offset += output.write(character, offset, 'utf8');
+    index += character.length;
+  }
+  return output.subarray(0, offset);
+}
+
+function sniffImageType(bytes) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    return 'image/png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) {
+    return 'image/gif';
+  }
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+      && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return 'application/octet-stream';
+}
+
+function decodeJsonImage(value) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw badRequest('Each image must be a data URL or base64 string', 'image', 'invalid_image');
+  }
+  const input = value.trim();
+  if (!/^data:/i.test(input)) {
+    const bytes = decodeBase64(input);
+    return { bytes, contentType: sniffImageType(bytes) };
+  }
+
+  const comma = input.indexOf(',');
+  if (comma === -1) {
+    throw badRequest('image contains an invalid data URL', 'image', 'invalid_image');
+  }
+  const metadata = input.slice(5, comma).split(';');
+  const contentType = metadata.shift().toLowerCase();
+  if (!/^image\/[a-z0-9!#$&^_.+-]+$/i.test(contentType)) {
+    throw badRequest('Data URL image content type must be image/*', 'image', 'invalid_image');
+  }
+
+  const isBase64 = metadata.at(-1)?.toLowerCase() === 'base64';
+  const bytes = isBase64
+    ? decodeBase64(input.slice(comma + 1))
+    : percentDecodedBytes(input.slice(comma + 1));
+  if (bytes.length === 0) {
+    throw badRequest('image data must not be empty', 'image', 'invalid_image');
+  }
+  return { bytes, contentType };
+}
+
+function jsonImages(value) {
+  if (value === undefined) return [];
+  const values = Array.isArray(value) ? value : [value];
+  if (values.length === 0 || values.length > 4) {
+    throw badRequest('image must contain between 1 and 4 images', 'image', 'invalid_image_count');
+  }
+  return values.map(decodeJsonImage);
+}
+
+function multipartParameters(parts) {
+  const fields = {};
+  const images = [];
+  const scalarFields = new Set(['prompt', 'model', 'n', 'size', 'response_format']);
+
+  for (const part of parts) {
+    if (part.name === 'image' || part.name === 'image[]') {
+      if (part.data.length === 0) {
+        throw badRequest('Uploaded images must not be empty', 'image', 'invalid_image');
+      }
+      const contentType = part.contentType ?? 'application/octet-stream';
+      if (!contentType.startsWith('image/') && contentType !== 'application/octet-stream') {
+        throw badRequest('Uploaded image content type must be image/*', 'image', 'invalid_image');
+      }
+      images.push({
+        bytes: Buffer.from(part.data),
+        contentType,
+        ...(part.filename ? { filename: part.filename } : {}),
+      });
+      if (images.length > 4) {
+        throw badRequest('A maximum of 4 images is allowed', 'image', 'invalid_image_count');
+      }
+      continue;
+    }
+
+    if (part.hasFilename) {
+      throw badRequest('Unsupported multipart file field: ' + part.name, part.name);
+    }
+    if (!scalarFields.has(part.name)) continue;
+    if (Object.hasOwn(fields, part.name)) {
+      throw badRequest('Multipart field must not be repeated: ' + part.name, part.name);
+    }
+    fields[part.name] = part.data.toString('utf8');
+  }
+
+  return { fields, images };
+}
+
+function modelList() {
+  const listed = models();
+  const entries = Array.isArray(listed) ? listed : listed?.data;
+  if (!Array.isArray(entries)) throw new TypeError('models() must return an array or an OpenAI list');
+
+  return {
+    object: 'list',
+    data: entries.map((entry) => {
+      if (typeof entry === 'string') {
+        return { id: entry, object: 'model', created: 0, owned_by: 'labs' };
+      }
+      if (entry && typeof entry.id === 'string') {
+        return { object: 'model', created: 0, owned_by: 'labs', ...entry };
+      }
+      throw new TypeError('Model registry entries must be IDs or model objects');
+    }),
+  };
+}
+
+function asUpstreamHttpError(error, fallbackMessage, fallbackCode) {
+  const status = Number(error?.status);
+  if (Number.isInteger(status) && status >= 400 && status <= 599) {
+    throw new HttpError(status, error.message || fallbackMessage, {
+      type: error.type || 'upstream_error',
+      code: error.code || fallbackCode,
+      headers: error.headers || {},
+      cause: error,
+    });
+  }
+  throw new HttpError(502, fallbackMessage, {
+    type: 'upstream_error',
+    code: fallbackCode,
+    cause: error,
+  });
+}
+
+async function upstreamImages(client, parameters) {
+  let result;
+  try {
+    result = await client.generate({
+      prompt: parameters.prompt,
+      model: parameters.model,
+      n: parameters.n,
+      size: parameters.size,
+      images: parameters.images,
+    });
+  } catch (error) {
+    asUpstreamHttpError(error, 'Image generation request failed', 'upstream_generate_failed');
+  }
+
+  if (!result || !Array.isArray(result.images) || result.images.length === 0) {
+    throw new HttpError(502, 'Image service returned an invalid image list', {
+      type: 'upstream_error',
+      code: 'invalid_upstream_response',
+    });
+  }
+  const upstreamImages = result.images.slice(0, parameters.n);
+  for (const image of upstreamImages) {
+    if (!image || typeof image.url !== 'string' || image.url.length === 0) {
+      throw new HttpError(502, 'Image service returned an invalid image URL', {
+        type: 'upstream_error',
+        code: 'invalid_upstream_response',
+      });
+    }
+  }
+
+  let data;
+  if (parameters.responseFormat === 'b64_json') {
+    try {
+      data = await Promise.all(upstreamImages.map(async (image) => {
+        const downloaded = await client.download(image.url);
+        if (!downloaded || !Buffer.isBuffer(downloaded.bytes)) {
+          throw new TypeError('download() must return a Buffer');
+        }
+        return { b64_json: downloaded.bytes.toString('base64') };
+      }));
+    } catch (error) {
+      asUpstreamHttpError(error, 'Failed to download generated image data', 'upstream_download_failed');
+    }
+  } else {
+    data = upstreamImages.map((image) => ({ url: image.url }));
+  }
+
+  let responseModel = result.model ?? parameters.model;
+  try {
+    responseModel = normalizeModel(responseModel);
+  } catch {
+    // Preserve a client-supplied model label if it is outside the local registry.
+  }
+
+  const response = {
+    created: Math.floor(Date.now() / 1000),
+    data,
+    model: responseModel,
+  };
+  if (result.requestId !== undefined) response.request_id = result.requestId;
+  return response;
+}
+
+function authorize(req, expectedApiKey) {
+  if (!expectedApiKey) return;
+  const header = req.headers.authorization;
+  const match = typeof header === 'string' ? /^Bearer[\t ]+([^\t\s]+)[\t ]*$/i.exec(header) : null;
+  if (apiKeyMatches(match?.[1] ?? '', expectedApiKey)) return;
+
+  throw new HttpError(401, 'Invalid or missing API key', {
+    type: 'authentication_error',
+    code: 'invalid_api_key',
+    headers: { 'WWW-Authenticate': 'Bearer realm="labs-image-proxy"' },
+  });
+}
+
+async function handleRequest(req, res, client, expectedApiKey) {
+  let pathname;
+  try {
+    pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+  } catch {
+    throw badRequest('Invalid request URL', null, 'invalid_url');
+  }
+
+  if (pathname === '/healthz') {
+    if (req.method !== 'GET') {
+      throw new HttpError(405, 'Method not allowed', {
+        code: 'method_not_allowed',
+        headers: { Allow: 'GET' },
+      });
+    }
+    sendJson(res, 200, {
+      status: 'ok',
+      runtime: process.version,
+      session: { cookie_configured: Boolean(client.authenticated()) },
+    });
+    return;
+  }
+
+  authorize(req, expectedApiKey);
+
+  const allowedMethod = pathname === '/v1/models' ? 'GET'
+    : ['/v1/images/generations', '/v1/images/edits'].includes(pathname) ? 'POST'
+      : null;
+  if (!allowedMethod) {
+    throw new HttpError(404, 'Not found', { code: 'not_found' });
+  }
+  if (req.method !== allowedMethod) {
+    throw new HttpError(405, 'Method not allowed', {
+      code: 'method_not_allowed',
+      headers: { Allow: allowedMethod },
+    });
+  }
+
+  if (pathname === '/v1/models') {
+    sendJson(res, 200, modelList());
+    return;
+  }
+
+  let parameters;
+  if (pathname === '/v1/images/generations') {
+    const input = await readJsonObject(req);
+    parameters = { ...commonParameters(input), images: [] };
+  } else if ((req.headers['content-type'] ?? '').toLowerCase().startsWith('multipart/form-data')) {
+    const { fields, images } = multipartParameters(await readMultipart(req));
+    if (images.length === 0) {
+      throw badRequest('At least one image is required for edits', 'image', 'missing_image');
+    }
+    parameters = { ...commonParameters(fields, true), images };
+  } else {
+    const input = await readJsonObject(req);
+    const images = jsonImages(input.image);
+    if (images.length === 0) {
+      throw badRequest('At least one image is required for edits', 'image', 'missing_image');
+    }
+    parameters = { ...commonParameters(input), images };
+  }
+
+  sendJson(res, 200, await upstreamImages(client, parameters));
+}
+
+export function createGateway({ client, apiKey = process.env.PROXY_API_KEY ?? '' } = {}) {
+  if (!client || typeof client.generate !== 'function'
+      || typeof client.download !== 'function' || typeof client.authenticated !== 'function') {
+    throw new TypeError('client must implement generate(), download(), and authenticated()');
+  }
+  if (typeof apiKey !== 'string') throw new TypeError('apiKey must be a string');
+
+  const server = http.createServer((req, res) => {
+    setSecurityHeaders(res);
+    handleRequest(req, res, client, apiKey).catch((error) => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      sendError(res, error);
+    });
+  });
+
+  server.on('clientError', (error, socket) => {
+    if (!socket.writable) return;
+    const status = error.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400;
+    const body = JSON.stringify({
+      error: {
+        message: 'Malformed HTTP request',
+        type: 'invalid_request_error',
+        param: null,
+        code: 'malformed_request',
+      },
+    });
+    socket.end(
+      'HTTP/1.1 ' + status + ' ' + (status === 431 ? 'Request Header Fields Too Large' : 'Bad Request') + '\r\n'
+      + 'Content-Type: application/json; charset=utf-8\r\n'
+      + 'Content-Length: ' + Buffer.byteLength(body) + '\r\n'
+      + 'Cache-Control: no-store\r\n'
+      + 'X-Content-Type-Options: nosniff\r\n'
+      + 'Connection: close\r\n\r\n'
+      + body,
+    );
+  });
+
+  return server;
+}
