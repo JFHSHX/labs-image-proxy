@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createLabsImageTool } from './tool.js'
 
 export const name = 'local-labs-image-proxy'
 
@@ -14,9 +15,9 @@ const latestImageAsset = 'asset:labs-latest.png'
 const latestImageRoute = '/dsh-go/v1/assets/local-labs-image-proxy/labs-latest.png'
 const latestMarkdown = '![Labs 出图](' + latestImageRoute + ')'
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8789'
-const DEFAULT_MODEL = 'labs-mai-image-2.7'
-const DEFAULT_SIZE = '1024x1024'
+export const DEFAULT_BASE_URL = 'http://127.0.0.1:8789'
+export const DEFAULT_MODEL = 'labs-mai-image-2.7'
+export const DEFAULT_SIZE = '1024x1024'
 const startScript = path.join(projectDir, 'start.sh')
 const STARTUP_TIMEOUT_MS = 20000
 const STARTUP_POLL_MS = 250
@@ -43,7 +44,7 @@ function parseEnv(text) {
   return map
 }
 
-async function loadEnv() {
+export async function loadEnv() {
   try {
     return parseEnv(await readFile(envFile, 'utf8'))
   } catch {
@@ -51,7 +52,7 @@ async function loadEnv() {
   }
 }
 
-async function resolveSettings(config = {}) {
+export async function resolveSettings(config = {}) {
   const env = await loadEnv()
   const rawBase = config.baseUrl ?? env.LABS_PROXY_BASE_URL ?? DEFAULT_BASE_URL
   const baseUrl = String(rawBase).replace(/\/+$/, '')
@@ -61,7 +62,7 @@ async function resolveSettings(config = {}) {
   return { baseUrl, apiKey: String(apiKey ?? ''), model: String(model), size: String(size) }
 }
 
-function friendly(error, isZh) {
+export function friendly(error, isZh) {
   const raw = error?.message ? String(error.message) : String(error ?? '')
   if (raw.includes('取消') || raw.toLowerCase().includes('aborted')) return isZh ? '已取消出图' : 'Image request canceled'
   if (raw.includes('本地服务启动失败')) return isZh ? '本地服务启动失败，端口可能被占用' : 'Failed to start the local service; the port may be in use'
@@ -77,7 +78,7 @@ function friendly(error, isZh) {
   return raw.slice(0, 120)
 }
 
-async function readHealth(settings) {
+export async function readHealth(settings) {
   try {
     const response = await fetch(settings.baseUrl + '/healthz', { method: 'GET' })
     if (!response.ok) {
@@ -138,7 +139,7 @@ async function waitForService(settings, signal) {
   }
 }
 
-async function ensureServiceRunning(settings, signal) {
+export async function ensureServiceRunning(settings, signal) {
   const current = await readHealth(settings)
   if (current.status !== 'down') return current
   if (!startupPromise) {
@@ -154,21 +155,23 @@ async function ensureServiceRunning(settings, signal) {
   return startupPromise
 }
 
-async function requestImage(settings, prompt, signal) {
-  if (!settings.apiKey) throw new Error('访问密钥缺失')
+export async function requestImages(settings, options, signal) {
+  const prompt = String(options?.prompt ?? '').trim()
+  const count = Number(options?.n ?? 1)
+  if (prompt === '') throw new Error('prompt 不能为空')
+  if (!Number.isInteger(count) || count < 1 || count > 4) throw new Error('n 必须是 1-4 的整数')
+  const headers = { 'content-type': 'application/json' }
+  if (settings.apiKey) headers.authorization = 'Bearer ' + settings.apiKey
   let response
   try {
     response = await fetch(settings.baseUrl + '/v1/images/generations', {
       method: 'POST',
       signal,
-      headers: {
-        authorization: 'Bearer ' + settings.apiKey,
-        'content-type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         model: settings.model,
         prompt,
-        n: 1,
+        n: count,
         size: settings.size,
         response_format: 'b64_json',
       }),
@@ -176,14 +179,29 @@ async function requestImage(settings, prompt, signal) {
   } catch {
     throw new Error('fetch failed')
   }
-  if (!response.ok) throw new Error(String(response.status))
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '')
+    throw new Error('HTTP ' + response.status + (detail ? ': ' + detail.slice(0, 200) : ''))
+  }
   const payload = await response.json().catch(() => ({}))
-  const image = payload?.data?.[0]?.b64_json
-  if (typeof image !== 'string' || image.length === 0) throw new Error('没有返回图片数据')
-  return image
+  const rows = Array.isArray(payload?.data) ? payload.data : []
+  const images = rows.map((row) => row?.b64_json).filter((value) => typeof value === 'string' && value.length > 0)
+  if (images.length === 0) throw new Error('没有返回图片数据')
+  return images
 }
 
 export function apply(ctx, config = {}) {
+  const mountTools = (toolCtx) => {
+    if (!toolCtx?.tools?.register) throw new Error('local-labs-image-proxy: tools service unavailable')
+    toolCtx.tools.register(createLabsImageTool(config))
+  }
+  if (typeof ctx.inject !== 'function') {
+    if (ctx.tools?.register) mountTools(ctx)
+    else throw new Error('local-labs-image-proxy: host does not support tools')
+  } else {
+    ctx.inject(['tools'], mountTools)
+  }
+
   ctx.inject(['dshGo'], (ctx) => {
     let panel = {
       status: 'unknown',
@@ -210,13 +228,13 @@ export function apply(ctx, config = {}) {
       return {
         pending: {
           label: isZh ? '正在启动并出图' : 'Starting and drawing',
-          timeoutMs: 120000,
+          timeoutMs: 60000,
         },
         result: async (signal) => {
           try {
             const settings = await resolveSettings(config)
             const health = await ensureServiceRunning(settings, signal)
-            const image = await requestImage(settings, draft, signal)
+            const [image] = await requestImages(settings, { prompt: draft, n: 1 }, signal)
             await mkdir(assetDir, { recursive: true })
             await writeFile(latestImage, Buffer.from(image, 'base64'))
             panel = {
