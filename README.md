@@ -90,6 +90,7 @@ node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",head
 
 - 未配置或 Cookie 失效：401 `authentication_required`。
 - 登录外的法律、年龄或图片同意步骤：403 `labs_access_forbidden`，请在浏览器完成后重试。
+- 参考附件触发生物识别告知未确认：451 `labs_biometric_notice_required`，请先在浏览器完成 biometric/consent notice 后重试；代理不会代为接受。
 - 原始 artifact 下载返回 403 时，若分享创建或分享详情也失败，会返回明确的 `share` 阶段错误。
 - 上游限流：429 `rate_limited`，保留可用的 `Retry-After`。
 - 不会自动登录，不绕过验证码、年龄门、法律确认或限流。

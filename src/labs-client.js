@@ -40,6 +40,13 @@ function responseMessage(payload) {
   return cleanText(payload.message || payload.detail || payload.code);
 }
 
+function biometricNotice(detail) {
+  const suffix = detail ? ': ' + detail : '';
+  return new LabsError(451, 'labs_biometric_notice_required',
+    'MAI Labs requires accepting the biometric notice before processing this attachment. Open MAI Labs in a browser, sign in, upload the reference image, and complete the biometric/consent notice' + suffix,
+    { type: 'upstream_error' });
+}
+
 function mapHttpError(response, payload, stage) {
   const detail = responseMessage(payload);
   const suffix = detail ? ': ' + detail : '';
@@ -58,6 +65,9 @@ function mapHttpError(response, payload, stage) {
       headers: retryAfter && /^\d+$/.test(retryAfter) ? { 'retry-after': retryAfter } : {},
     });
   }
+  if (response.status === 451) {
+    return biometricNotice(detail);
+  }
   if (response.status === 408 || response.status === 504) {
     return new LabsError(504, 'generation_timeout', 'MAI Labs timed out during ' + stage + suffix);
   }
@@ -74,6 +84,7 @@ function unwrapTrpc(payload) {
     const nested = envelope.error.json ?? envelope.error;
     const message = responseMessage(nested) || 'MAI Labs tRPC request failed';
     const status = Number(nested?.data?.httpStatus ?? nested?.status ?? 502);
+    if (status === 451) throw biometricNotice(message);
     throw new LabsError(status === 401 ? 401 : status === 403 ? 403 : status === 429 ? 429 : 502,
       status === 401 ? 'authentication_required' : status === 429 ? 'rate_limited' : 'labs_trpc_error', message);
   }
@@ -373,7 +384,9 @@ export class LabsClient {
       let event;
       try { event = JSON.parse(data); } catch { return; }
       if (event.error) {
-        const status = Number(event.status || 502);
+        const rawStatus = event.status ?? event.error?.status ?? 502;
+        const status = Number(rawStatus) || 502;
+        if (status === 451) throw biometricNotice(responseMessage(event.error ?? event));
         throw new LabsError(status === 401 ? 401 : status === 403 ? 403 : status === 429 ? 429 : 502,
           event.code || 'labs_stream_error', responseMessage(event) || 'MAI Labs stream returned an error');
       }

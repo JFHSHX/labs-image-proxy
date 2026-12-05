@@ -121,6 +121,38 @@ test('LabsClient maps upstream auth and rate errors', async (t) => {
   });
 });
 
+test('LabsClient maps 451 biometric notice from HTTP and SSE', async (t) => {
+  const http451 = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(451, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Biometric notice required before processing this attachment.' } }));
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: http451.origin, timeout: 5000 });
+  await assert.rejects(client.generate({ prompt: 'x' }), (error) => {
+    assert.ok(error instanceof LabsError);
+    assert.equal(error.status, 451);
+    assert.equal(error.code, 'labs_biometric_notice_required');
+    assert.match(error.message, /biometric notice/i);
+    assert.match(error.message, /Biometric notice required before processing this attachment/);
+    return true;
+  });
+
+  const sse451 = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"error":{"status":451,"message":"Biometric notice required before processing this attachment."}}\r\ndata: [DONE]\r\n');
+    },
+  });
+  const sseClient = new LabsClient({ cookie: TEST_COOKIE, baseURL: sse451.origin, timeout: 5000 });
+  await assert.rejects(sseClient.generate({ prompt: 'x' }), (error) => {
+    assert.ok(error instanceof LabsError);
+    assert.equal(error.status, 451);
+    assert.equal(error.code, 'labs_biometric_notice_required');
+    return true;
+  });
+});
+
 test('LabsClient rejects streams that end without images', async (t) => {
   const upstream = await startFakeLabs(t, {
     stream: ({ res }) => {
