@@ -111,7 +111,7 @@ node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",head
 dsh plugin --profile web add /root/workspace/labs-image-proxy/dsh-go-plugin
 ```
 
-插件默认走 `http://127.0.0.1:8789`，需要先用 `./start.sh` 启动服务。它会读取本项目的 `.env` 获取 `PROXY_API_KEY`；没有该文件时，只显示服务未配置的提示。生成的图片保存在 `dsh-go-plugin/assets/labs-latest.png`，该文件默认不入 Git。
+插件默认走 `http://127.0.0.1:8789`。点「出图」时如果服务没启动，插件会自动执行 `./start.sh` 拉起服务；20 秒内没起来会提示启动失败。它会读取本项目的 `.env` 获取 `PROXY_API_KEY`；没有该文件时，只显示服务未配置的提示。生成的图片保存在 `dsh-go-plugin/assets/labs-latest.png`，该文件默认不入 Git。
 
 ## 范围
 

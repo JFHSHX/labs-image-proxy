@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'local-labs-image-proxy'
@@ -16,6 +17,10 @@ const latestMarkdown = '![Labs 出图](' + latestImageRoute + ')'
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8789'
 const DEFAULT_MODEL = 'labs-mai-image-2.7'
 const DEFAULT_SIZE = '1024x1024'
+const startScript = path.join(projectDir, 'start.sh')
+const STARTUP_TIMEOUT_MS = 20000
+const STARTUP_POLL_MS = 250
+let startupPromise = null
 
 function zh(event) {
   return !String(event?.locale).startsWith('en')
@@ -58,6 +63,8 @@ async function resolveSettings(config = {}) {
 
 function friendly(error, isZh) {
   const raw = error?.message ? String(error.message) : String(error ?? '')
+  if (raw.includes('取消') || raw.toLowerCase().includes('aborted')) return isZh ? '已取消出图' : 'Image request canceled'
+  if (raw.includes('本地服务启动失败')) return isZh ? '本地服务启动失败，端口可能被占用' : 'Failed to start the local service; the port may be in use'
   if (raw.includes('fetch failed')) return isZh ? '本地出图服务没启动或连不上' : 'Local image service is unreachable'
   if (raw.includes('超时') || raw.toLowerCase().includes('timeout')) return isZh ? '出图超时了' : 'Image request timed out'
   if (raw.includes('写入') || raw.toLowerCase().includes('write')) return isZh ? '图片保存失败' : 'Could not save the image'
@@ -86,6 +93,65 @@ async function readHealth(settings) {
   } catch {
     return { status: 'down', statusText: '服务未连接', cookieConfigured: false }
   }
+}
+
+function delay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        clearTimeout(timer)
+        reject(new Error('取消'))
+      }, { once: true })
+    }
+  })
+}
+
+function startLocalService() {
+  return new Promise((resolve, reject) => {
+    let child
+    try {
+      child = spawn('bash', [startScript], {
+        cwd: projectDir,
+        detached: true,
+        stdio: 'ignore',
+        env: process.env,
+      })
+    } catch {
+      reject(new Error('本地服务启动失败'))
+      return
+    }
+    child.on('error', () => reject(new Error('本地服务启动失败')))
+    child.unref()
+    resolve()
+  })
+}
+
+async function waitForService(settings, signal) {
+  const deadline = Date.now() + STARTUP_TIMEOUT_MS
+  for (;;) {
+    if (signal?.aborted) throw new Error('取消')
+    const health = await readHealth(settings)
+    if (health.status !== 'down') return health
+    if (Date.now() >= deadline) return health
+    await delay(STARTUP_POLL_MS, signal)
+  }
+}
+
+async function ensureServiceRunning(settings, signal) {
+  const current = await readHealth(settings)
+  if (current.status !== 'down') return current
+  if (!startupPromise) {
+    startupPromise = (async () => {
+      await startLocalService()
+      const health = await waitForService(settings, signal)
+      if (health.status === 'down') throw new Error('本地服务启动失败')
+      return health
+    })().finally(() => {
+      startupPromise = null
+    })
+  }
+  return startupPromise
 }
 
 async function requestImage(settings, prompt, signal) {
@@ -143,16 +209,16 @@ export function apply(ctx, config = {}) {
       }
       return {
         pending: {
-          label: isZh ? '正在出图' : 'Drawing',
-          timeoutMs: 60000,
+          label: isZh ? '正在启动并出图' : 'Starting and drawing',
+          timeoutMs: 120000,
         },
         result: async (signal) => {
           try {
             const settings = await resolveSettings(config)
+            const health = await ensureServiceRunning(settings, signal)
             const image = await requestImage(settings, draft, signal)
             await mkdir(assetDir, { recursive: true })
             await writeFile(latestImage, Buffer.from(image, 'base64'))
-            const health = await readHealth(settings)
             panel = {
               ...panel,
               ...health,
@@ -219,8 +285,8 @@ export function apply(ctx, config = {}) {
             {
               type: 'text',
               text: isZh
-                ? '在输入框写提示词，点上方「出图」。生成后只复制 Markdown，不会自动发送。'
-                : 'Type a prompt, tap Draw above. It copies Markdown only and never sends it.',
+                ? '在输入框写提示词，点上方「出图」。服务没启动时会自动拉起；生成后只复制 Markdown，不会自动发送。'
+                : 'Type a prompt, tap Draw above. The local service starts automatically if it is down. It copies Markdown only and never sends it.',
             },
           ],
         }
