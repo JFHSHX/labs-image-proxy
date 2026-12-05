@@ -160,21 +160,31 @@ export async function requestImages(settings, options, signal) {
   const count = Number(options?.n ?? 1)
   if (prompt === '') throw new Error('prompt 不能为空')
   if (!Number.isInteger(count) || count < 1 || count > 4) throw new Error('n 必须是 1-4 的整数')
+
+  const references = Array.isArray(options?.images)
+    ? options.images.filter((value) => typeof value === 'string' && value.trim() !== '').map((value) => value.trim())
+    : []
+  if (references.length > 4) throw new Error('参考图最多 4 张')
+  const hasReferences = references.length > 0
+  const endpoint = hasReferences ? '/v1/images/edits' : '/v1/images/generations'
+  const body = {
+    model: settings.model,
+    prompt,
+    n: count,
+    size: settings.size,
+    response_format: 'b64_json',
+  }
+  if (hasReferences) body.image = references.length === 1 ? references[0] : references
+
   const headers = { 'content-type': 'application/json' }
   if (settings.apiKey) headers.authorization = 'Bearer ' + settings.apiKey
   let response
   try {
-    response = await fetch(settings.baseUrl + '/v1/images/generations', {
+    response = await fetch(settings.baseUrl + endpoint, {
       method: 'POST',
       signal,
       headers,
-      body: JSON.stringify({
-        model: settings.model,
-        prompt,
-        n: count,
-        size: settings.size,
-        response_format: 'b64_json',
-      }),
+      body: JSON.stringify(body),
     })
   } catch {
     throw new Error('fetch failed')
