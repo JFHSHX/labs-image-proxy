@@ -1,9 +1,10 @@
 # labs-image-proxy
 
-把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API。独立项目，不依赖或修改 `bing-image-proxy`。
+把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API，并支持 [MAI-Voice-2.1](https://labs.microsoft.ai/?model=mai-voice-2-1) 的网页语音合成。独立项目，不依赖或修改 `bing-image-proxy`。
 
 - Node.js 22+，原生 ESM，零 npm 运行时依赖。
 - 文生图、最多 4 张参考图的图生图。
+- 语音合成（MAI-Voice-2.1），URL / `b64_json` 输出。
 - URL / `b64_json` 输出，可选本地 Bearer 鉴权。
 - 默认仅监听 `127.0.0.1:8789`，不使用无头浏览器。
 
@@ -35,6 +36,14 @@ Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享
 | `LABS_TIMEOUT` | `300000` | 单次上游请求超时，毫秒 |
 | `PROXY_API_KEY` | 空 | 设置后，API 请求需 `Authorization: Bearer <key>` |
 
+语音相关环境变量（dsh-go 插件读取，非网关必需）：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `LABS_VOICE_MODEL` | `labs-mai-voice-2.1` | 默认语音模型 |
+| `LABS_VOICE` | `en-US-Harper` | 默认音色（MAI Voice 2.1 标签 `[voice_style]` 的 voice 部分） |
+| `LABS_STYLE` | `neutral` | 默认风格（同一个标签的 Style 部分） |
+
 ## 启动与检查
 
 ```bash
@@ -53,13 +62,19 @@ npm run check
 | `GET /v1/models` | OpenAI 模型列表 |
 | `POST /v1/images/generations` | 文生图 |
 | `POST /v1/images/edits` | 图生图，multipart 或 JSON |
+| `POST /v1/audio/speech` | 语音合成，模型固定为 `labs-mai-voice-2.1` |
 
 公开模型：
+
+> 出图清晰度：代理会在每次提示词后自动追加「最高可用像素 + 最大清晰度」要求（sharp focus、fine detail、clean edges、no blur/noise/compression artifacts/upscaling）。上游 Labs 目前只接受 `aspectRatio`，最终像素仍以上游返回为准。
 
 | 对外模型 | Labs 上游 ID |
 |---|---|
 | `labs-mai-image-2.7`（默认） | `mai-image-2-7` |
 | `labs-mai-image-2.7-flash` | `mai-image-2-7-flash` |
+| `labs-mai-voice-2.1` | `mai-voice-2-1` |
+
+语音合成模型只有 `labs-mai-voice-2.1`，对应上游 `mai-voice-2-1`；网关拒绝其他模型，避免把语音请求发给图像模型。
 
 文生图示例：
 
@@ -73,7 +88,29 @@ node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",head
 
 `n` 为 1–4，表示从同一次 Labs 任务返回的图片中取前 N 张；不会为凑数量重复生成或绕过额度。
 
-### 为什么返回分享链接
+### 语音合成
+
+调用一次语音合成时，实际上游依次为：
+
+1. `conversations.create`（title 取文本前 80 字符）
+2. `conversations.addPromptAndInitResponse`（text 为 `[voice_style] 文本`，`lastMessageId` 为 `null`）
+3. `/api/chat/stream`（不带 `generateImage` / `aspectRatio`）
+4. 对 SSE 里 `audio` 事件指向的模型消息调用 `POST /api/share`，再用 `GET /api/share/<id>` 读取 `/api/shared-artifacts/...` 分享地址
+5. 若 `response_format` 不是 `url`，下载该分享音频地址
+
+`conversations.create` 的 modelId 使用上游模型 ID（`mai-voice-2-1`），代理统一通过 `canonicalModel()` / `resolveModel()` 在 `labs-mai-voice-2.1` 与 `mai-voice-2-1` 间转换。
+
+语音请求体：`model` 固定为 `labs-mai-voice-2.1`，`input` / `text` 为要朗读的文本（≤32000 字符），`voice` 与 `style` 默认 `en-US-Harper` 与 `neutral`；`response_format` 支持 `mp3`（默认）、`url`、`b64_json`。`voice` 与 `style` 会按 MAI Voice 2.1 网页约定组成 `[voice_style]` 前缀追加到文本前（`voiceTag()` / `buildVoicePrompt()` 只允许字母、数字、空格、下划线和连字符，禁止换行、方括号和冒号）。返回 `data[]` 为 `[{ b64_json, format, content_type }]`，`format` 与 `content_type` 按实际音频嗅探结果返回，未知时回落 `mp3`。音频下载上限 50 MiB，并复用与图片相同的重定向与来源校验。
+
+语音合成示例：
+
+```bash
+node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"labs-mai-voice-2.1",input:"你好，这是 MAI Voice 2.1 的测试",voice:"zh-CN-Mei",style:"neutral",response_format:"b64_json"})}).then(r=>r.json()).then(r=>console.log(r.data[0].format,r.data[0].b64_json.length))'
+```
+
+可用音色与风格见 [上游协议记录](docs/upstream-protocol.md) 的语音章节。
+
+## 为什么返回分享链接
 
 当前登录态下，Labs 的私有 artifact 地址 `/api/artifacts/...` 对 API 请求返回 403。客户端因此对每张返回图片调用一次 `POST /api/share`，再用 `GET /api/share/<id>` 读取 `/api/shared-artifacts/...` 地址。所以本代理返回的图片 URL 是**分享制品地址**，知道链接即可访问，不要把返回 URL 当作私密内容。
 
@@ -106,6 +143,7 @@ node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",head
 - 输入框上方状态条：**出图面板**（点一下打开面板）。
 - 面板：显示本地代理状态、模型、最近一次提示词和生成的图片。
 - Agent 工具：`labs_image_generate`（参数 `prompt`、可选 `model` / `size` / `n` / `filename` / `image` / `images`；如果用户消息里带了参考图，必须通过 `image` 或 `images` 原样带上，最多 4 张；成功返回 `savedTo`、`paths`、`referenceCount`、`referenceImages` 和图片 Markdown）。
+- Agent 工具：`labs_voice_generate`（参数 `text`、可选 `model` / `voice` / `style` / `filename`；成功返回 `savedTo`、`paths`、`format`、`voice`、`style` 和音频 Markdown `[Labs voice](<绝对路径>)`；生成的是音频文件，不要传给 `present_image`）。
 
 安装：
 

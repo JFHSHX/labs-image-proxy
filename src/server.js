@@ -2,7 +2,9 @@ import http from 'node:http';
 
 import {
   DEFAULT_MODEL,
+  DEFAULT_VOICE_MODEL,
   models as registryModels,
+  isVoiceModel,
   normalizeModel,
   resolveModel,
 } from './models.js';
@@ -85,6 +87,138 @@ function commonParameters(input, multipart = false) {
     size,
     responseFormat,
   };
+}
+
+const VOICE_TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _-]*$/;
+
+function voiceTag(value, param, fallback) {
+  const candidate = String(value ?? fallback).trim();
+  if (!candidate || !VOICE_TAG_PATTERN.test(candidate) || candidate.length > 64) {
+    throw badRequest(param + ' must use letters, digits, spaces, underscores, or hyphens', param);
+  }
+  return candidate;
+}
+
+function selectedVoiceModel(value) {
+  const candidate = value === undefined || value === null || String(value).trim() === ''
+    ? DEFAULT_VOICE_MODEL
+    : value;
+  const model = selectedModel(candidate);
+  if (!isVoiceModel(model)) {
+    throw badRequest('/v1/audio/speech requires labs-mai-voice-2.1', 'model', 'invalid_model');
+  }
+  return model;
+}
+
+function speechParameters(input) {
+  const source = input?.input !== undefined ? input.input : input?.text;
+  if (typeof source !== 'string' || source.trim() === '') {
+    throw badRequest('input is required and must be a non-empty string', 'input', 'missing_input');
+  }
+  const speechText = source.trim();
+  if (speechText.length > 32_000) {
+    throw badRequest('input exceeds 32000 characters', 'input');
+  }
+
+  const responseFormat = input?.response_format === undefined ? 'mp3' : input.response_format;
+  if (!['mp3', 'url', 'b64_json'].includes(responseFormat)) {
+    throw badRequest('response_format must be mp3, url, or b64_json', 'response_format');
+  }
+
+  return {
+    input: speechText,
+    model: selectedVoiceModel(input?.model),
+    voice: voiceTag(input?.voice, 'voice', 'en-US-Harper'),
+    style: voiceTag(input?.style, 'style', 'neutral'),
+    responseFormat,
+  };
+}
+
+function audioFormatName(contentType) {
+  const value = String(contentType || '').split(';', 1)[0].toLowerCase();
+  if (value === 'audio/wav' || value === 'audio/x-wav' || value === 'audio/wave') return 'wav';
+  if (value === 'audio/mpeg' || value === 'audio/mp3') return 'mp3';
+  if (value === 'audio/ogg' || value === 'audio/oga') return 'ogg';
+  if (value === 'audio/aac') return 'aac';
+  if (value === 'audio/mp4' || value === 'audio/m4a') return 'm4a';
+  if (value === 'audio/flac') return 'flac';
+  if (value === 'audio/webm') return 'webm';
+  return value.startsWith('audio/') ? value.slice(6) : 'audio';
+}
+
+async function upstreamSpeech(client, parameters) {
+  if (typeof client.generateVoice !== 'function' || typeof client.downloadAudio !== 'function') {
+    throw new HttpError(501, 'Voice support is not available in this gateway client', {
+      type: 'upstream_error',
+      code: 'voice_support_unavailable',
+    });
+  }
+
+  let result;
+  try {
+    result = await client.generateVoice({
+      prompt: parameters.input,
+      model: parameters.model,
+      voice: parameters.voice,
+      style: parameters.style,
+    });
+  } catch (error) {
+    asUpstreamHttpError(error, 'Voice generation request failed', 'upstream_generate_failed');
+  }
+
+  if (!result || !Array.isArray(result.audio) || result.audio.length === 0) {
+    throw new HttpError(502, 'Voice service returned an invalid audio list', {
+      type: 'upstream_error',
+      code: 'invalid_upstream_response',
+    });
+  }
+  const upstreamAudio = result.audio;
+  for (const audio of upstreamAudio) {
+    if (!audio || typeof audio.url !== 'string' || audio.url.length === 0) {
+      throw new HttpError(502, 'Voice service returned an invalid audio URL', {
+        type: 'upstream_error',
+        code: 'invalid_upstream_response',
+      });
+    }
+  }
+
+  let data;
+  if (parameters.responseFormat === 'url') {
+    data = upstreamAudio.map((audio) => ({ url: audio.url }));
+  } else {
+    try {
+      data = await Promise.all(upstreamAudio.map(async (audio) => {
+        const downloaded = await client.downloadAudio(audio.url);
+        if (!downloaded || !Buffer.isBuffer(downloaded.bytes)) {
+          throw new TypeError('downloadAudio() must return a Buffer');
+        }
+        return {
+          b64_json: downloaded.bytes.toString('base64'),
+          format: audioFormatName(downloaded.contentType),
+          content_type: downloaded.contentType,
+        };
+      }));
+    } catch (error) {
+      asUpstreamHttpError(error, 'Failed to download generated audio data', 'upstream_download_failed');
+    }
+  }
+
+  let responseModel = result.model ?? parameters.model;
+  try {
+    responseModel = normalizeModel(responseModel);
+  } catch {
+    // Preserve a client-supplied model label if it is outside the local registry.
+  }
+
+  const response = {
+    created: Math.floor(Date.now() / 1000),
+    data,
+    model: responseModel,
+    voice: parameters.voice,
+    style: parameters.style,
+  };
+  if (result.requestId !== undefined) response.request_id = result.requestId;
+  return response;
 }
 
 function decodeBase64(value) {
@@ -351,7 +485,7 @@ async function handleRequest(req, res, client, expectedApiKey) {
   authorize(req, expectedApiKey);
 
   const allowedMethod = pathname === '/v1/models' ? 'GET'
-    : ['/v1/images/generations', '/v1/images/edits'].includes(pathname) ? 'POST'
+    : ['/v1/images/generations', '/v1/images/edits', '/v1/audio/speech'].includes(pathname) ? 'POST'
       : null;
   if (!allowedMethod) {
     throw new HttpError(404, 'Not found', { code: 'not_found' });
@@ -365,6 +499,13 @@ async function handleRequest(req, res, client, expectedApiKey) {
 
   if (pathname === '/v1/models') {
     sendJson(res, 200, modelList());
+    return;
+  }
+
+  if (pathname === '/v1/audio/speech') {
+    const input = await readJsonObject(req);
+    const parameters = speechParameters(input);
+    sendJson(res, 200, await upstreamSpeech(client, parameters));
     return;
   }
 
