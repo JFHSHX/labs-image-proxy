@@ -108,7 +108,7 @@ node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",head
 node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"labs-mai-voice-2.1",input:"你好，这是 MAI Voice 2.1 的测试",voice:"zh-CN-Mei",style:"neutral",response_format:"b64_json"})}).then(r=>r.json()).then(r=>console.log(r.data[0].format,r.data[0].b64_json.length))'
 ```
 
-可用音色与风格见 [上游协议记录](docs/upstream-protocol.md) 的语音章节。
+可用音色与风格见 [上游协议记录](docs/upstream-protocol.md) 的语音章节；完整使用指南见 [MAI Voice 2.1 使用指南](docs/voice-usage.md)。
 
 ## 为什么返回分享链接
 
