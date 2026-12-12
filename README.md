@@ -25,7 +25,7 @@ chmod 600 .env
 LABS_COOKIE=在这里填入完整Cookie
 ```
 
-Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享给第三方；本项目也不会将它写入记忆。Cookie 失效后更新 `.env` 并重启。
+Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享给第三方；本项目也不会将它写入记忆。Cookie 失效后更新 `.env` 并重启，或直接换用下面「登录保活」里的自动接管。
 
 其他环境变量：
 
@@ -35,6 +35,15 @@ Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享
 | `LABS_BASE_URL` | `https://labs.microsoft.ai` | 上游地址，测试时可指向假服务 |
 | `LABS_TIMEOUT` | `300000` | 单次上游请求超时，毫秒 |
 | `PROXY_API_KEY` | 空 | 设置后，API 请求需 `Authorization: Bearer <key>` |
+
+登录保活 / 换 cookie（无需重启和手改 `.env`）：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `LABS_ENV_FILE` | `.env` | 应用新 cookie 时写回哪个文件 |
+| `LABS_COOKIE_SOURCES` | `Cookie.txt` | 监听的导出文件，多个用 `;` 分隔，**整串要加单引号**（否则 `start.sh` 源码 `.env` 时会被分号截断） |
+| `LABS_SESSION_POLL_SECONDS` | `15` | 监听间隔 |
+| `LABS_KEEPALIVE_MINUTES` | `20` | 探测/保活间隔（只能观察，实测不能真正续期） |
 
 语音相关环境变量（dsh-go 插件读取，非网关必需）：
 
@@ -63,6 +72,8 @@ npm run check
 | `POST /v1/images/generations` | 文生图 |
 | `POST /v1/images/edits` | 图生图，multipart 或 JSON |
 | `POST /v1/audio/speech` | 语音合成，模型固定为 `labs-mai-voice-2.1` |
+| `GET /session` | 登录态快照（`state` / cookie 元数据，不含值） |
+| `POST /session/refresh` | 热替换 cookie：body `{ cookie, source?, persist? }`，并立即探测一次 |
 
 公开模型：
 
@@ -108,7 +119,11 @@ node -e 'fetch("http://127.0.0.1:8789/v1/images/generations",{method:"POST",head
 node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"labs-mai-voice-2.1",input:"你好，这是 MAI Voice 2.1 的测试",voice:"zh-CN-Mei",style:"neutral",response_format:"b64_json"})}).then(r=>r.json()).then(r=>console.log(r.data[0].format,r.data[0].b64_json.length))'
 ```
 
-可用音色与风格见 [上游协议记录](docs/upstream-protocol.md) 的语音章节。
+可用音色与风格见 [上游协议记录](docs/upstream-protocol.md) 的语音章节；完整使用指南见 [MAI Voice 2.1 使用指南](docs/voice-usage.md)。
+
+## 登录保活与换 cookie
+
+Labs 登录是 Azure App Service Easy Auth 的不透明 session（实测约 7–8 小时有效，浏览器关闭即掉，设备码 / `/.auth/login/aad` / `/.auth/refresh` 都无法脚本化续期）。代理内置维护层：每 20 分钟用 `GET /.auth/me` 探测一次，每 15 秒监视一次导出的 cookie 文件，发现变化就自动应用到内存并写回 `.env`，全程不重启、不手改文件；也可用 `POST /session/refresh` 或 `node scripts/refresh-cookie.js <导出文件>` 手动推送。细节与实测结论见 [登录保活流程](docs/session-maintenance.md)。
 
 ## 为什么返回分享链接
 

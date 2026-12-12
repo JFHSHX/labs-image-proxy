@@ -1,10 +1,33 @@
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { LabsClient } from './labs-client.js';
+import { SessionStore } from './session.js';
 import { createGateway } from './server.js';
 
 export { createGateway };
+export { SessionStore };
 export { models, normalizeModel } from './models.js';
+
+const DEFAULT_COOKIE_SOURCES = ['Cookie.txt'];
+
+export function defaultEnvFile() {
+  return join(fileURLToPath(import.meta.url), '..', '..', '.env');
+}
+
+function splitList(value) {
+  return String(value ?? '')
+    .split(/[;,\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+export function parseEnvCount(value, fallback, label) {
+  if (value === undefined || value === '' || value === null) return fallback;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) throw new TypeError(label + ' must be a non-negative number');
+  return number;
+}
 
 export function parsePort(value) {
   if (value === undefined || value === '') return 8789;
@@ -37,7 +60,18 @@ export function startGateway(env = process.env) {
     baseURL: env.LABS_BASE_URL,
     timeout: parseTimeout(env.LABS_TIMEOUT),
   });
-  const server = createGateway({ client, apiKey: env.PROXY_API_KEY ?? '' });
+  const session = new SessionStore({
+    client,
+    envFile: (env.LABS_ENV_FILE ?? '').trim() || defaultEnvFile(),
+    cookieSources: splitList(env.LABS_COOKIE_SOURCES ?? '').length > 0
+      ? splitList(env.LABS_COOKIE_SOURCES)
+      : DEFAULT_COOKIE_SOURCES,
+    pollSeconds: parseEnvCount(env.LABS_SESSION_POLL_SECONDS, 15, 'LABS_SESSION_POLL_SECONDS'),
+    keepAliveMinutes: parseEnvCount(env.LABS_KEEPALIVE_MINUTES, 20, 'LABS_KEEPALIVE_MINUTES'),
+    log: (entry) => console.log('[session] ' + JSON.stringify(entry)),
+  });
+
+  const server = createGateway({ client, apiKey: env.PROXY_API_KEY ?? '', session });
   const port = parsePort(env.PORT);
 
   server.on('error', (error) => {
@@ -48,7 +82,9 @@ export function startGateway(env = process.env) {
     const bound = server.address();
     const boundPort = typeof bound === 'object' && bound ? bound.port : port;
     console.log('labs-image-proxy listening on http://' + address.trim() + ':' + boundPort);
+    session.start();
   });
+  server.on('close', () => session.stop());
   return server;
 }
 

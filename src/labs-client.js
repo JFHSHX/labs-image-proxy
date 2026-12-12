@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 
 import { ipv4Fetch } from './http-ipv4.js';
 
+import { isClearingCookie, parseCookieJar } from './session.js';
+
 import { DEFAULT_STYLE, DEFAULT_VOICE, DEFAULT_VOICE_MODEL, canonicalModel, resolveModel } from './models.js';
 
 const DEFAULT_BASE_URL = 'https://labs.microsoft.ai';
@@ -176,15 +178,20 @@ export class LabsClient {
     this.timeout = options.timeout === undefined ? DEFAULT_TIMEOUT : Number(options.timeout);
     if (!Number.isSafeInteger(this.timeout) || this.timeout <= 0) throw new TypeError('timeout must be positive milliseconds');
     this.fetchImpl = options.fetchImpl ?? ipv4Fetch;
-    this.jar = new Map();
-    for (const part of this.cookie.split(';')) {
-      const at = part.indexOf('=');
-      if (at > 0) this.jar.set(part.slice(0, at).trim(), part.slice(at + 1).trim());
-    }
+    this.jar = parseCookieJar(this.cookie);
   }
 
   authenticated() {
     return this.cookie.length > 0;
+  }
+
+  /** Replace the session cookie at runtime (manual refresh, no restart). */
+  setCookie(cookie) {
+    const value = String(cookie ?? '').trim();
+    if (/[\r\n]/.test(value)) throw new TypeError('LABS_COOKIE must not contain newlines');
+    this.cookie = value;
+    this.jar = parseCookieJar(value);
+    return this.cookieHeader();
   }
 
   cookieHeader() {
@@ -197,6 +204,8 @@ export class LabsClient {
       ? response.headers.getSetCookie()
       : [response.headers.get('set-cookie')].filter(Boolean);
     for (const line of values) {
+      // Ignore logouts: Easy Auth clears the session with a 1970 expiry.
+      if (isClearingCookie(line)) continue;
       const pair = line.split(';', 1)[0];
       const at = pair.indexOf('=');
       if (at > 0) this.jar.set(pair.slice(0, at).trim(), pair.slice(at + 1).trim());

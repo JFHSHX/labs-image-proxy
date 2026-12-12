@@ -18,6 +18,8 @@ import {
   setSecurityHeaders,
 } from './http-utils.js';
 
+import { cookieMetadata } from './session.js';
+
 export { DEFAULT_MODEL, normalizeModel };
 
 export function models() {
@@ -459,7 +461,7 @@ function authorize(req, expectedApiKey) {
   });
 }
 
-async function handleRequest(req, res, client, expectedApiKey) {
+async function handleRequest(req, res, client, expectedApiKey, session) {
   let pathname;
   try {
     pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -477,12 +479,60 @@ async function handleRequest(req, res, client, expectedApiKey) {
     sendJson(res, 200, {
       status: 'ok',
       runtime: process.version,
-      session: { cookie_configured: Boolean(client.authenticated()) },
+      session: {
+        cookie_configured: Boolean(client.authenticated()),
+        ...(session ? session.snapshot() : {}),
+      },
     });
     return;
   }
 
   authorize(req, expectedApiKey);
+
+  if (pathname === '/session') {
+    if (req.method !== 'GET') {
+      throw new HttpError(405, 'Method not allowed', {
+        code: 'method_not_allowed',
+        headers: { Allow: 'GET' },
+      });
+    }
+    if (!session) {
+      throw new HttpError(501, 'Session maintenance is not running', { code: 'session_unavailable' });
+    }
+    sendJson(res, 200, { session: session.snapshot(), cookie: cookieMetadata(client.cookie ?? '') });
+    return;
+  }
+
+  if (pathname === '/session/refresh') {
+    if (req.method !== 'POST') {
+      throw new HttpError(405, 'Method not allowed', {
+        code: 'method_not_allowed',
+        headers: { Allow: 'POST' },
+      });
+    }
+    if (!session) {
+      throw new HttpError(501, 'Session maintenance is not running', { code: 'session_unavailable' });
+    }
+    const body = await readJsonObject(req);
+    const cookie = typeof body.cookie === 'string' ? body.cookie : '';
+    if (!cookie.trim()) throw badRequest('cookie must be a non-empty string', 'cookie');
+    if (body.persist !== undefined && typeof body.persist !== 'boolean') {
+      throw badRequest('persist must be a boolean', 'persist');
+    }
+    const applied = await session.applyCookie(cookie, { source: typeof body.source === 'string' ? body.source : 'http', persist: body.persist });
+    // Probe right away so the caller learns whether the new cookie is alive
+    // instead of waiting for the next keep-alive tick.
+    let snapshot = session.snapshot();
+    if (typeof session.probeOnce === 'function') {
+      try {
+        snapshot = await session.probeOnce();
+      } catch {
+        snapshot = session.snapshot();
+      }
+    }
+    sendJson(res, 200, { session: snapshot, cookie: cookieMetadata(client.cookie ?? ''), applied });
+    return;
+  }
 
   const allowedMethod = pathname === '/v1/models' ? 'GET'
     : ['/v1/images/generations', '/v1/images/edits', '/v1/audio/speech'].includes(pathname) ? 'POST'
@@ -531,7 +581,7 @@ async function handleRequest(req, res, client, expectedApiKey) {
   sendJson(res, 200, await upstreamImages(client, parameters));
 }
 
-export function createGateway({ client, apiKey = process.env.PROXY_API_KEY ?? '' } = {}) {
+export function createGateway({ client, apiKey = process.env.PROXY_API_KEY ?? '', session } = {}) {
   if (!client || typeof client.generate !== 'function'
       || typeof client.download !== 'function' || typeof client.authenticated !== 'function') {
     throw new TypeError('client must implement generate(), download(), and authenticated()');
@@ -540,7 +590,7 @@ export function createGateway({ client, apiKey = process.env.PROXY_API_KEY ?? ''
 
   const server = http.createServer((req, res) => {
     setSecurityHeaders(res);
-    handleRequest(req, res, client, apiKey).catch((error) => {
+    handleRequest(req, res, client, apiKey, session).catch((error) => {
       if (res.headersSent) {
         res.destroy();
         return;
