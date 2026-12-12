@@ -1,6 +1,6 @@
 # labs-image-proxy
 
-把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API，并支持 [MAI-Voice-2.1](https://labs.microsoft.ai/?model=mai-voice-2-1) 的网页语音合成。独立项目，不依赖或修改 `bing-image-proxy`。
+把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API，并支持 [MAI-Voice-2.1](https://labs.microsoft.ai/?model=mai-voice-2-1) 的网页语音合成。
 
 - Node.js 22+，原生 ESM，零 npm 运行时依赖。
 - 文生图、最多 4 张参考图的图生图。
