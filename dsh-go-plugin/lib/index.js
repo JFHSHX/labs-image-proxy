@@ -3,6 +3,8 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createLabsImageTool } from './tool.js'
+import { createLabsVoiceTool } from './voice-tool.js'
+import { createLabsInspirationTool } from './inspiration-tool.js'
 
 export const name = 'local-labs-image-proxy'
 
@@ -18,6 +20,19 @@ const latestMarkdown = '![Labs 出图](' + latestImageRoute + ')'
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:8789'
 export const DEFAULT_MODEL = 'labs-mai-image-2.7'
 export const DEFAULT_SIZE = '1024x1024'
+export const DEFAULT_VOICE_MODEL = 'labs-mai-voice-2.1'
+export const DEFAULT_VOICE = 'en-US-Harper'
+export const DEFAULT_STYLE = 'neutral'
+const RESOLUTION_REQUIREMENT = 'Generate at the highest available pixel resolution and maximum clarity: sharp focus, fine texture and detail, clean edges, no blur, no noise, no compression artifacts, no upscaling.'
+const RESOLUTION_REQUIREMENT_MARKER = 'Resolution requirement: ' + RESOLUTION_REQUIREMENT
+
+export function withResolutionRequirement(prompt) {
+  const text = String(prompt ?? '').trim()
+  if (text === '') return ''
+  if (text.includes(RESOLUTION_REQUIREMENT_MARKER)) return text
+  return text + '\n\n' + RESOLUTION_REQUIREMENT_MARKER
+}
+
 const startScript = path.join(projectDir, 'start.sh')
 const STARTUP_TIMEOUT_MS = 20000
 const STARTUP_POLL_MS = 250
@@ -59,7 +74,18 @@ export async function resolveSettings(config = {}) {
   const apiKey = config.apiKey ?? env.PROXY_API_KEY
   const model = config.model ?? env.LABS_MODEL ?? DEFAULT_MODEL
   const size = config.size ?? env.LABS_IMAGE_SIZE ?? DEFAULT_SIZE
-  return { baseUrl, apiKey: String(apiKey ?? ''), model: String(model), size: String(size) }
+  const voiceModel = config.voiceModel ?? env.LABS_VOICE_MODEL ?? DEFAULT_VOICE_MODEL
+  const voice = config.voice ?? env.LABS_VOICE ?? DEFAULT_VOICE
+  const style = config.style ?? env.LABS_STYLE ?? DEFAULT_STYLE
+  return {
+    baseUrl,
+    apiKey: String(apiKey ?? ''),
+    model: String(model),
+    size: String(size),
+    voiceModel: String(voiceModel),
+    voice: String(voice),
+    style: String(style),
+  }
 }
 
 export function friendly(error, isZh) {
@@ -156,7 +182,7 @@ export async function ensureServiceRunning(settings, signal) {
 }
 
 export async function requestImages(settings, options, signal) {
-  const prompt = String(options?.prompt ?? '').trim()
+  const prompt = withResolutionRequirement(options?.prompt)
   const count = Number(options?.n ?? 1)
   if (prompt === '') throw new Error('prompt 不能为空')
   if (!Number.isInteger(count) || count < 1 || count > 4) throw new Error('n 必须是 1-4 的整数')
@@ -200,10 +226,59 @@ export async function requestImages(settings, options, signal) {
   return images
 }
 
+export async function requestVoice(settings, options, signal) {
+  const source = options?.text ?? options?.prompt ?? ''
+  const text = String(source).trim()
+  if (text === '') throw new Error('text 不能为空')
+  if (text.length > 32000) throw new Error('text 太长了')
+
+  const voice = String(options?.voice ?? settings.voice ?? DEFAULT_VOICE).trim()
+  const style = String(options?.style ?? settings.style ?? DEFAULT_STYLE).trim()
+  if (voice === '' || style === '') throw new Error('voice 和 style 不能为空')
+
+  const headers = { 'content-type': 'application/json' }
+  if (settings.apiKey) headers.authorization = 'Bearer ' + settings.apiKey
+  const body = {
+    model: String(options?.model ?? settings.voiceModel ?? DEFAULT_VOICE_MODEL),
+    input: text,
+    voice,
+    style,
+    response_format: 'b64_json',
+  }
+  let response
+  try {
+    response = await fetch(settings.baseUrl + '/v1/audio/speech', {
+      method: 'POST',
+      signal,
+      headers,
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw new Error('fetch failed')
+  }
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '')
+    throw new Error('HTTP ' + response.status + (detail ? ': ' + detail.slice(0, 200) : ''))
+  }
+  const payload = await response.json().catch(() => ({}))
+  const rows = Array.isArray(payload?.data) ? payload.data : []
+  const audio = rows
+    .map((row) => ({
+      b64_json: typeof row?.b64_json === 'string' ? row.b64_json : '',
+      format: typeof row?.format === 'string' ? row.format : '',
+      content_type: typeof row?.content_type === 'string' ? row.content_type : '',
+    }))
+    .filter((row) => row.b64_json !== '')
+  if (audio.length === 0) throw new Error('没有返回语音数据')
+  return audio
+}
+
 export function apply(ctx, config = {}) {
   const mountTools = (toolCtx) => {
     if (!toolCtx?.tools?.register) throw new Error('local-labs-image-proxy: tools service unavailable')
     toolCtx.tools.register(createLabsImageTool(config))
+    toolCtx.tools.register(createLabsVoiceTool(config))
+    toolCtx.tools.register(createLabsInspirationTool(config))
   }
   if (typeof ctx.inject !== 'function') {
     if (ctx.tools?.register) mountTools(ctx)

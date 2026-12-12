@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { LabsClient, LabsError } from '../src/labs-client.js';
-import { PNG_BYTES, TEST_COOKIE, sendJson, startFakeLabs, trpcData } from './helpers.js';
+import { PNG_BYTES, TEST_COOKIE, WAV_BYTES, sendJson, startFakeLabs, trpcData } from './helpers.js';
 
 test('LabsClient creates a conversation, streams and returns shared artifacts', async (t) => {
   const upstream = await startFakeLabs(t, {
@@ -151,6 +151,131 @@ test('LabsClient maps 451 biometric notice from HTTP and SSE', async (t) => {
     assert.equal(error.code, 'labs_biometric_notice_required');
     return true;
   });
+});
+
+test('LabsClient generateVoice tags the prompt and parses SSE audio', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"audio":{"type":"audio/wav","content":"' + WAV_BYTES.toString('base64') + '"}}\r\ndata: [DONE]\r\n');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const result = await client.generateVoice({
+    prompt: 'hello voice',
+    voice: 'en-US-Harper',
+    style: 'neutral',
+    model: 'labs-mai-voice-2.1',
+  });
+
+  assert.deepEqual(result.audio, [{ url: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64') }]);
+  assert.equal(result.model, 'labs-mai-voice-2.1');
+
+  const create = upstream.requests.find((item) => item.path === '/api/trpc/conversations.create');
+  assert.deepEqual(create.json, { 0: { title: 'hello voice', modelId: 'mai-voice-2-1' } });
+
+  const init = upstream.requests.find((item) => item.path.endsWith('/conversations.addPromptAndInitResponse'));
+  assert.deepEqual(init.json, {
+    0: {
+      conversationId: 'conversation-offline',
+      text: '[en-US-Harper_neutral] hello voice',
+      modelId: 'mai-voice-2-1',
+      lastMessageId: null,
+    },
+  });
+
+  const stream = upstream.requests.find((item) => item.path === '/api/chat/stream');
+  assert.equal(stream.json.modelId, 'mai-voice-2-1');
+  assert.equal(stream.json.generateImage, false);
+  assert.equal(stream.json.aspectRatio, undefined);
+  assert.equal(typeof stream.json.userLocation.timezone, 'string');
+});
+
+test('LabsClient generateVoice shares URL audio before returning', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"audio":{"type":"url","url":"/api/artifacts/private/voice.wav"}}\r\ndata: [DONE]\r\n');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const result = await client.generateVoice({
+    prompt: 'voice url',
+    voice: 'zh-CN-Mei',
+    style: 'neutral',
+    model: 'labs-mai-voice-2.1',
+  });
+
+  assert.deepEqual(result.audio, [
+    { url: 'http://127.0.0.1:' + upstream.server.address().port + '/api/shared-artifacts/share-0/1' },
+  ]);
+
+  const share = upstream.requests.find((item) => item.path === '/api/share');
+  assert.equal(share.method, 'POST');
+  assert.deepEqual(share.json, { modelMessageId: 'pending-offline' });
+  assert.equal(share.json.imageIndex, undefined);
+  assert.equal(
+    upstream.requests.some((item) => item.path === '/api/share/share-0'),
+    true,
+  );
+});
+
+test('LabsClient rejects invalid voice prompts before upstream', async () => {
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: 'http://127.0.0.1:9', timeout: 5000 });
+
+  await assert.rejects(client.generateVoice({ prompt: ' ' }), (error) => {
+    assert.ok(error instanceof LabsError);
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'invalid_prompt');
+    return true;
+  });
+
+  await assert.rejects(client.generateVoice({ prompt: 'hello', voice: 'bad/voice' }), (error) => {
+    assert.ok(error instanceof LabsError);
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'invalid_voice');
+    return true;
+  });
+
+  await assert.rejects(client.generateVoice({ prompt: 'hello', voice: 'en-US-Harper', style: 'bad/style' }), (error) => {
+    assert.ok(error instanceof LabsError);
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'invalid_style');
+    return true;
+  });
+});
+
+test('LabsClient decodes audio data URLs and rejects non-audio responses', async (t) => {
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: 'http://127.0.0.1:9', timeout: 5000 });
+  const dataUrl = 'data:audio/wav;base64,' + WAV_BYTES.toString('base64');
+  const decoded = await client.downloadAudio(dataUrl);
+  assert.ok(decoded.bytes.equals(WAV_BYTES));
+  assert.equal(decoded.contentType, 'audio/wav');
+
+  const audioUpstream = await startFakeLabs(t, {
+    fallback: ({ res, url }) => {
+      if (url.pathname === '/api/audio/1') {
+        res.writeHead(200, { 'content-type': 'audio/wav' });
+        res.end(WAV_BYTES);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<html>not audio</html>');
+    },
+  });
+  const upstreamClient = new LabsClient({ cookie: TEST_COOKIE, baseURL: audioUpstream.origin, timeout: 5000 });
+  const downloaded = await upstreamClient.downloadAudio(audioUpstream.origin + '/api/audio/1');
+  assert.ok(downloaded.bytes.equals(WAV_BYTES));
+  assert.equal(downloaded.contentType, 'audio/wav');
+
+  await assert.rejects(
+    upstreamClient.downloadAudio(audioUpstream.origin + '/api/audio/not-audio'),
+    (error) => {
+      assert.equal(error.status, 502);
+      assert.equal(error.code, 'invalid_audio_content');
+      return true;
+    },
+  );
 });
 
 test('LabsClient rejects streams that end without images', async (t) => {

@@ -7,6 +7,7 @@ import {
   PNG_BYTES,
   TEST_API_KEY,
   TEST_COOKIE,
+  WAV_BYTES,
   httpRequest,
   listenServer,
   startFakeLabs,
@@ -14,8 +15,10 @@ import {
 
 function fakeClient(options = {}) {
   const calls = [];
+  const downloadAudioCalls = [];
   return {
     calls,
+    downloadAudioCalls,
     authenticated: () => true,
     async generate(parameters) {
       calls.push(parameters);
@@ -26,9 +29,33 @@ function fakeClient(options = {}) {
         images: options.images ?? [{ url: 'http://upstream.test/images/1.png' }],
       };
     },
+    async generateVoice(parameters) {
+      calls.push(parameters);
+      if (options.generateVoiceError) throw options.generateVoiceError;
+      return {
+        model: 'mai-voice-2-1',
+        requestId: 'voice-offline-request',
+        audio: options.audio ?? [{ url: 'http://upstream.test/audio/a.mp3' }],
+      };
+    },
     async download(url) {
       return { bytes: PNG_BYTES, contentType: 'image/png', url };
     },
+    async downloadAudio(url) {
+      downloadAudioCalls.push(url);
+      if (options.downloadAudioError) throw options.downloadAudioError;
+      return options.downloadAudio ?? { bytes: WAV_BYTES, contentType: 'audio/wav' };
+    },
+  };
+}
+
+function clientWithoutVoiceSupport() {
+  const fake = fakeClient();
+  return {
+    calls: fake.calls,
+    authenticated: fake.authenticated,
+    generate: fake.generate,
+    download: fake.download,
   };
 }
 
@@ -65,7 +92,141 @@ test('Gateway exposes health without auth and protects the model list', async (t
   assert.deepEqual(authorized.json.data.map((item) => item.id), [
     'labs-mai-image-2.7-flash',
     'labs-mai-image-2.7',
+    'labs-mai-voice-2.1',
   ]);
+});
+
+test('Gateway speaks text with default voice and returns b64_json audio', async (t) => {
+  const client = fakeClient();
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/speech', {
+    input: 'hello offline voice',
+    response_format: 'b64_json',
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.model, 'labs-mai-voice-2.1');
+  assert.equal(response.json.voice, 'en-US-Harper');
+  assert.equal(response.json.style, 'neutral');
+  assert.equal(response.json.request_id, 'voice-offline-request');
+  assert.equal(response.json.data.length, 1);
+  assert.equal(response.json.data[0].format, 'wav');
+  assert.equal(response.json.data[0].content_type, 'audio/wav');
+  assert.equal(response.json.data[0].b64_json, WAV_BYTES.toString('base64'));
+  assert.deepEqual(client.downloadAudioCalls, ['http://upstream.test/audio/a.mp3']);
+
+  assert.equal(client.calls.length, 1);
+  assert.equal(client.calls[0].prompt, 'hello offline voice');
+  assert.equal(client.calls[0].model, 'mai-voice-2-1');
+  assert.equal(client.calls[0].voice, 'en-US-Harper');
+  assert.equal(client.calls[0].style, 'neutral');
+});
+
+test('Gateway can return speech URLs without downloading audio', async (t) => {
+  const client = fakeClient({
+    audio: [
+      { url: 'http://upstream.test/audio/a.mp3' },
+      { url: 'http://upstream.test/audio/b.mp3' },
+    ],
+  });
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/speech', {
+    input: 'return links',
+    model: 'labs-mai-voice-2.1',
+    voice: 'zh-CN-Xiaoxiao',
+    style: 'neutral',
+    response_format: 'url',
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.voice, 'zh-CN-Xiaoxiao');
+  assert.deepEqual(response.json.data, [
+    { url: 'http://upstream.test/audio/a.mp3' },
+    { url: 'http://upstream.test/audio/b.mp3' },
+  ]);
+  assert.deepEqual(client.downloadAudioCalls, []);
+  assert.equal(client.calls[0].voice, 'zh-CN-Xiaoxiao');
+});
+
+test('Gateway reports missing voice support when the client has no voice methods', async (t) => {
+  const client = clientWithoutVoiceSupport();
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/speech', { input: 'no support' });
+  assert.equal(response.status, 501);
+  assert.equal(response.json.error.code, 'voice_support_unavailable');
+});
+
+test('Gateway rejects invalid speech parameters before upstream', async (t) => {
+  const client = fakeClient();
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const missingInput = await gatewayRequest(gateway.origin, '/v1/audio/speech', { input: '   ' });
+  assert.equal(missingInput.status, 400);
+  assert.equal(missingInput.json.error.param, 'input');
+  assert.equal(missingInput.json.error.code, 'missing_input');
+
+  const invalidFormat = await gatewayRequest(gateway.origin, '/v1/audio/speech', {
+    input: 'hello',
+    response_format: 'aiff',
+  });
+  assert.equal(invalidFormat.status, 400);
+  assert.equal(invalidFormat.json.error.param, 'response_format');
+
+  const imageModel = await gatewayRequest(gateway.origin, '/v1/audio/speech', {
+    input: 'hello',
+    model: 'labs-mai-image-2.7',
+  });
+  assert.equal(imageModel.status, 400);
+  assert.equal(imageModel.json.error.code, 'invalid_model');
+
+  const invalidVoice = await gatewayRequest(gateway.origin, '/v1/audio/speech', {
+    input: 'hello',
+    voice: 'bad/voice',
+  });
+  assert.equal(invalidVoice.status, 400);
+  assert.equal(invalidVoice.json.error.param, 'voice');
+
+  assert.equal(client.calls.length, 0);
+});
+
+test('Gateway reaches Labs voice chat and tags the prompt as [voice_style]', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"audio":{"type":"audio/wav","content":"' + WAV_BYTES.toString('base64') + '"}}\r\ndata: [DONE]\r\n');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/speech', {
+    input: 'hello labs voice',
+    voice: 'en-US-Harper',
+    style: 'neutral',
+    response_format: 'b64_json',
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.model, 'labs-mai-voice-2.1');
+  assert.equal(response.json.data[0].format, 'wav');
+  assert.equal(response.json.data[0].b64_json, WAV_BYTES.toString('base64'));
+
+  const create = upstream.requests.find((item) => item.path === '/api/trpc/conversations.create');
+  assert.equal(create.json[0].modelId, 'mai-voice-2-1');
+
+  const init = upstream.requests.find((item) => item.path.endsWith('/conversations.addPromptAndInitResponse'));
+  assert.equal(init.json[0].text, '[en-US-Harper_neutral] hello labs voice');
+  assert.equal(init.json[0].modelId, 'mai-voice-2-1');
+  assert.equal(init.json[0].lastMessageId, null);
+
+  const stream = upstream.requests.find((item) => item.path === '/api/chat/stream');
+  assert.equal(stream.json.modelId, 'mai-voice-2-1');
+  assert.equal(stream.json.generateImage, false);
+  assert.equal(stream.json.aspectRatio, undefined);
+  assert.equal(upstream.requests.some((item) => item.path === '/api/share'), false);
 });
 
 test('Gateway maps parameters and slices upstream images by n', async (t) => {

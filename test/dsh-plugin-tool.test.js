@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createLabsImageTool } from '../dsh-go-plugin/lib/tool.js'
+import { withResolutionRequirement } from '../dsh-go-plugin/lib/index.js'
 
 const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=='
 
@@ -85,6 +86,7 @@ test('labs_image_generate writes returned images to disk', async () => {
     assert.equal(seen[0].model, 'test-model')
     assert.equal(seen[0].size, '16:9')
     assert.equal(seen[0].response_format, 'b64_json')
+    assert.equal(seen[0].prompt, withResolutionRequirement('一只小鸟'))
 
     const files = await readdir(outputDir)
     assert.deepEqual(files.sort(), ['plugin-tool-test-1.png', 'plugin-tool-test-2.png'])
@@ -144,7 +146,7 @@ test('labs_image_generate includes a single user reference image', async () => {
     assert.deepEqual(result.referenceImages, [referencePath])
     assert.deepEqual(result.paths, [path.join(outputDir, 'reference-test.png')])
     assert.equal(seen.length, 1)
-    assert.equal(seen[0].prompt, '把参考图改成壁纸')
+    assert.equal(seen[0].prompt, withResolutionRequirement('把参考图改成壁纸'))
     assert.equal(seen[0].size, '16:9')
     assert.equal(seen[0].response_format, 'b64_json')
     assert.ok(String(seen[0].image).startsWith('data:image/png;base64,'))
@@ -225,4 +227,17 @@ test('labs_image_generate rejects more than 4 reference images', async () => {
     () => tool.execute({ prompt: 'test', images: ['a.png', 'b.png', 'c.png', 'd.png', 'e.png'] }, {}),
     /参考图最多 4 张/
   )
+})
+
+test('withResolutionRequirement appends the resolution requirement once', () => {
+  const base = '高清城市夜景'
+  const first = withResolutionRequirement(base)
+  const markers = first.split('\n\n').filter((part) => part.startsWith('Resolution requirement: '))
+
+  assert.equal(markers.length, 1)
+  assert.ok(first.startsWith(base + '\n\n'))
+  const twice = withResolutionRequirement(first)
+  assert.equal(twice, first)
+  assert.equal(withResolutionRequirement(''), '')
+  assert.equal(withResolutionRequirement('   '), '')
 })

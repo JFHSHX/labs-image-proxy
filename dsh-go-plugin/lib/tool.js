@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { ensureServiceRunning, requestImages, resolveSettings } from './index.js'
+import { ensureServiceRunning, requestImages, resolveSettings, withResolutionRequirement } from './index.js'
 
 const DEFAULT_OUTPUT_DIR = '/sdcard/Download/DSH-Go'
 const MAX_PROMPT_CHARS = 4000
@@ -129,13 +129,13 @@ async function normalizeReferenceImages(args) {
 export function createLabsImageTool(config = {}) {
   return {
     name: 'labs_image_generate',
-    description: 'Generate images through the local labs-image-proxy OpenAI-compatible gateway. If the user sent one or more reference images, pass them as image/images and include every user-provided reference image; do not ignore them and do not run a text-only generation. Returns savedTo PNG paths and Markdown for the native dsh-go chat. After success, call present_image with every path in savedTo, then include the returned Markdown verbatim in the final reply.',
+    description: 'Generate images through the local labs-image-proxy OpenAI-compatible gateway. Every request is biased toward the highest available pixel resolution and maximum clarity; final pixels still depend on the upstream Labs model. If the user sent one or more reference images, pass them as image/images and include every user-provided reference image; do not ignore them and do not run a text-only generation. Returns savedTo PNG paths and Markdown for the native dsh-go chat. After success, call present_image with every path in savedTo, then include the returned Markdown verbatim in the final reply.',
     parameters: {
       type: 'object',
       properties: {
         prompt: {
           type: 'string',
-          description: 'Image prompt; required, non-empty.',
+          description: 'Image prompt; required, non-empty. The proxy automatically appends a highest-available-resolution and maximum-clarity requirement.',
           maxLength: MAX_PROMPT_CHARS,
         },
         model: {
@@ -196,9 +196,10 @@ export function createLabsImageTool(config = {}) {
 
       const references = await normalizeReferenceImages(args)
       const referencePaths = references.map((reference) => reference.sourcePath).filter(Boolean)
+      const upstreamPrompt = withResolutionRequirement(prompt)
 
       await ensureServiceRunning(settings, args?.signal)
-      const images = await requestImages(settings, { prompt, n: count, images: references.map((reference) => reference.payload) }, args?.signal)
+      const images = await requestImages(settings, { prompt: upstreamPrompt, n: count, images: references.map((reference) => reference.payload) }, args?.signal)
       if (!Array.isArray(images) || images.length === 0) throw new Error('proxy returned no image data')
 
       const outputDir = defaultOutputDir(config)
@@ -226,7 +227,7 @@ export function createLabsImageTool(config = {}) {
         count: paths.length,
         model: settings.model,
         size: settings.size,
-        prompt,
+        prompt: upstreamPrompt,
         referenceCount: references.length,
         referenceImages: referencePaths,
       }

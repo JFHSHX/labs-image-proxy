@@ -2,12 +2,17 @@ import { randomBytes } from 'node:crypto';
 
 import { ipv4Fetch } from './http-ipv4.js';
 
-import { canonicalModel, resolveModel } from './models.js';
+import { DEFAULT_STYLE, DEFAULT_VOICE, DEFAULT_VOICE_MODEL, canonicalModel, resolveModel } from './models.js';
 
 const DEFAULT_BASE_URL = 'https://labs.microsoft.ai';
 const DEFAULT_TIMEOUT = 300_000;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_AUDIO_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const AUDIO_TYPES = new Set([
+  'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/wave',
+  'audio/ogg', 'audio/oga', 'audio/aac', 'audio/mp4', 'audio/flac', 'audio/webm',
+]);
 
 export class LabsError extends Error {
   constructor(status, code, message, options = {}) {
@@ -100,6 +105,34 @@ function sniffImage(bytes) {
       && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
   if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif';
   return '';
+}
+
+function sniffAudio(bytes) {
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+      && bytes.subarray(8, 12).toString('ascii') === 'WAVE') return 'audio/wav';
+  if (bytes.length >= 4 && bytes.subarray(0, 4).toString('ascii') === 'fLaC') return 'audio/flac';
+  if (bytes.length >= 4 && bytes.subarray(0, 4).equals(Buffer.from([0x4f, 0x67, 0x67, 0x53]))) return 'audio/ogg';
+  if (bytes.length >= 4 && bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) return 'audio/webm';
+  if (bytes.length >= 8 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') return 'audio/mp4';
+  if (bytes.length >= 3 && bytes.subarray(0, 3).equals(Buffer.from([0x49, 0x44, 0x33]))) return 'audio/mpeg';
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] === 0xf1 || bytes[1] === 0xf9)) return 'audio/aac';
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'audio/mpeg';
+  return '';
+}
+
+function voiceTag(value, label, fallback) {
+  const text = String(value ?? fallback ?? '').trim();
+  if (!text || /[\r\n\[\]:]/.test(text) || !/^[A-Za-z0-9][A-Za-z0-9 _-]*$/.test(text) || text.length > 64) {
+    throw new LabsError(400, 'invalid_' + label,
+      label + ' must use letters, digits, spaces, underscores, or hyphens');
+  }
+  return text;
+}
+
+function buildVoicePrompt(prompt, voice, style) {
+  const text = String(prompt ?? '').trim();
+  if (!text) throw new LabsError(400, 'invalid_prompt', 'prompt must not be empty');
+  return '[' + voiceTag(voice, 'voice', DEFAULT_VOICE) + '_' + voiceTag(style, 'style', DEFAULT_STYLE) + '] ' + text;
 }
 
 export function resolveAspectRatio(size) {
@@ -310,6 +343,52 @@ export class LabsClient {
     return new URL(relative, this.baseURL).href;
   }
 
+    async shareAudio(modelMessageId) {
+    const create = await this.request('/api/share', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ modelMessageId }),
+    });
+    const createText = await create.response.text();
+    let createPayload;
+    if (createText) {
+      try { createPayload = JSON.parse(createText); } catch { /* mapped below */ }
+    }
+    if (!create.response.ok) throw mapHttpError(create.response, createPayload, 'share creation');
+    if (createPayload === undefined) throw new LabsError(502, 'invalid_share_response', 'MAI Labs returned non-JSON share data');
+    const shareId = typeof createPayload.id === 'string' ? createPayload.id : createPayload.share?.id;
+    if (typeof shareId !== 'string' || !shareId) {
+      throw new LabsError(502, 'invalid_share_response', 'MAI Labs did not return a share id');
+    }
+
+    const detail = await this.request('/api/share/' + shareId, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+    });
+    const detailText = await detail.response.text();
+    let detailPayload;
+    if (detailText) {
+      try { detailPayload = JSON.parse(detailText); } catch { /* mapped below */ }
+    }
+    if (!detail.response.ok) throw mapHttpError(detail.response, detailPayload, 'share audio lookup');
+    if (detailPayload === undefined) throw new LabsError(502, 'invalid_share_response', 'MAI Labs returned non-JSON share data');
+
+    const message = Array.isArray(detailPayload?.messages)
+      ? detailPayload.messages.find((item) => item?.primaryArtifact?.url)
+      : null;
+    const artifact = message?.primaryArtifact;
+    const relative = typeof artifact?.url === 'string' ? artifact.url : '';
+    if (!relative) {
+      throw new LabsError(502, 'invalid_share_response', 'MAI Labs share did not include an audio artifact');
+    }
+    const declared = typeof artifact?.mimeType === 'string' ? artifact.mimeType.toLowerCase() : '';
+    return {
+      shareId,
+      url: new URL(relative, this.baseURL).href,
+      contentType: AUDIO_TYPES.has(declared) ? declared : 'audio/mpeg',
+    };
+  }
+
   async generate({ prompt, model, n = 1, size, images = [] }) {
     if (!this.authenticated()) {
       throw new LabsError(401, 'authentication_required',
@@ -427,6 +506,132 @@ export class LabsClient {
     };
   }
 
+  async generateVoice({ prompt, voice, style, model }) {
+    if (!this.authenticated()) {
+      throw new LabsError(401, 'authentication_required',
+        'MAI Labs requires sign-in. Set LABS_COOKIE from an authenticated labs.microsoft.ai browser session.');
+    }
+    const text = String(prompt ?? '').trim();
+    if (!text) throw new LabsError(400, 'invalid_prompt', 'prompt must not be empty');
+    if ([...text].length > 32_000) throw new LabsError(400, 'invalid_prompt', 'prompt exceeds 32000 characters');
+    const tagged = buildVoicePrompt(text, voice, style);
+    const upstreamModel = resolveModel(
+      model === undefined || model === null || String(model).trim() === '' ? DEFAULT_VOICE_MODEL : model,
+    );
+    const title = [...text].slice(0, 80).join('');
+    const created = await this.trpc('conversations.create', { title, modelId: upstreamModel });
+    const conversationId = created?.id ?? created?.conversation?.id;
+    if (typeof conversationId !== 'string' || !conversationId) {
+      throw new LabsError(502, 'invalid_conversation_response', 'MAI Labs did not return a conversation id');
+    }
+
+    const initialized = await this.trpc('conversations.addPromptAndInitResponse', {
+      conversationId,
+      text: tagged,
+      modelId: upstreamModel,
+      lastMessageId: null,
+    });
+    const pendingModelMessageId = initialized?.modelMessage?.id;
+    if (typeof pendingModelMessageId !== 'string' || !pendingModelMessageId) {
+      throw new LabsError(502, 'invalid_message_response', 'MAI Labs did not return a pending model message id');
+    }
+
+    const streamBody = {
+      conversationId,
+      modelId: upstreamModel,
+      pendingModelMessageId,
+      generateImage: false,
+      isFirstMessage: true,
+      userLocation: { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' },
+    };
+    const { response } = await this.request('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream', traceparent: traceparent() },
+      body: JSON.stringify(streamBody),
+    });
+    if (!response.ok) {
+      const textBody = await response.text();
+      let payload;
+      try { payload = JSON.parse(textBody); } catch { payload = { error: cleanText(textBody) }; }
+      throw mapHttpError(response, payload, 'voice generation');
+    }
+    if (!response.body) throw new LabsError(502, 'empty_stream', 'MAI Labs returned an empty response stream');
+
+    const audioFound = [];
+    const seen = new Set();
+    let requestId = response.headers.get('x-request-id') || undefined;
+    let buffer = '';
+    const decoder = new TextDecoder();
+    let finished = false;
+
+    const collectAudio = (audio) => {
+      if (!audio || typeof audio !== 'object') return;
+      const type = typeof audio.type === 'string' ? audio.type.toLowerCase() : '';
+      const candidate = type === 'url' ? audio.url : audio.content ?? audio.url ?? audio.data;
+      if (typeof candidate !== 'string') return;
+      const trimmed = candidate.trim();
+      if (!trimmed) return;
+      const resolved = type === 'url' || /^https?:\/\//i.test(trimmed)
+        ? new URL(trimmed, this.baseURL).href
+        : trimmed.startsWith('data:')
+          ? trimmed
+          : 'data:' + (AUDIO_TYPES.has(type) ? type : 'audio/mpeg') + ';base64,' + trimmed.replace(/\s+/g, '');
+      if (seen.has(resolved)) return;
+      seen.add(resolved);
+      audioFound.push({ url: resolved });
+    };
+
+    const consume = (line) => {
+      const trimmedLine = line.trimEnd();
+      if (!/^data:/i.test(trimmedLine)) return;
+      const data = trimmedLine.slice(5).trimStart();
+      if (!data) return;
+      if (data === '[DONE]') { finished = true; return; }
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      if (event.error) {
+        const rawStatus = event.status ?? event.error?.status ?? 502;
+        const status = Number(rawStatus) || 502;
+        if (status === 451) throw biometricNotice(responseMessage(event.error ?? event));
+        throw new LabsError(status === 401 ? 401 : status === 403 ? 403 : status === 429 ? 429 : 502,
+          event.code || 'labs_stream_error', responseMessage(event) || 'MAI Labs stream returned an error');
+      }
+      requestId ||= event.requestId || event.request_id || event.latestRequestId || undefined;
+      collectAudio(event.audio);
+    };
+
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) consume(line);
+    }
+    buffer += decoder.decode();
+    if (buffer) consume(buffer);
+    if (!audioFound.length) {
+      throw new LabsError(502, finished ? 'no_audio_returned' : 'incomplete_stream',
+        finished ? 'MAI Labs completed without returning audio' : 'MAI Labs stream ended without audio');
+    }
+    const sharedAudio = [];
+    const sharedSeen = new Set();
+    for (const audio of audioFound) {
+      if (audio.url.startsWith('data:')) {
+        sharedAudio.push(audio);
+        continue;
+      }
+      const shared = await this.shareAudio(pendingModelMessageId);
+      if (sharedSeen.has(shared.url)) continue;
+      sharedSeen.add(shared.url);
+      sharedAudio.push({ url: shared.url });
+    }
+
+    return {
+      audio: sharedAudio,
+      model: canonicalModel(upstreamModel),
+      ...(requestId ? { requestId } : {}),
+    };
+  }
+
   async download(value) {
     if (typeof value !== 'string' || !value) throw new LabsError(502, 'invalid_image_url', 'Image URL is empty');
     if (value.startsWith('data:')) {
@@ -450,5 +655,49 @@ export class LabsClient {
       throw new LabsError(502, 'invalid_image_content', 'Image endpoint did not return image data');
     }
     return { bytes, contentType: detected || declared };
+  }
+
+  async downloadAudio(value) {
+    if (typeof value !== 'string' || !value) throw new LabsError(502, 'invalid_audio_url', 'Audio URL is empty');
+    if (value.startsWith('data:')) {
+      const comma = value.indexOf(',');
+      if (comma === -1) throw new LabsError(502, 'invalid_audio_url', 'Unsupported audio data URL');
+      const metadata = value.slice(5, comma).split(';');
+      const declared = metadata.shift().toLowerCase();
+      const isBase64 = metadata.at(-1)?.toLowerCase() === 'base64';
+      const encoded = value.slice(comma + 1);
+      const bytes = isBase64
+        ? Buffer.from(encoded.replace(/\s+/g, ''), 'base64')
+        : Buffer.from(decodeURIComponent(encoded), 'utf8');
+      if (bytes.length === 0) throw new LabsError(502, 'invalid_audio_content', 'Audio data URL is empty');
+      if (bytes.length > MAX_AUDIO_DOWNLOAD_BYTES) {
+        throw new LabsError(502, 'audio_too_large', 'Generated audio exceeds 50 MiB');
+      }
+      const detected = sniffAudio(bytes);
+      if (!AUDIO_TYPES.has(declared) && !detected) {
+        throw new LabsError(502, 'invalid_audio_content', 'Audio data URL did not contain audio data');
+      }
+      return { bytes, contentType: detected || (AUDIO_TYPES.has(declared) ? declared : 'audio/mpeg') };
+    }
+
+    const { response } = await this.request(value, {
+      headers: { accept: 'audio/mpeg,audio/wav,audio/ogg,audio/aac,audio/flac,audio/webm,*/*' },
+    }, { download: true });
+    if (!response.ok) {
+      const payload = { error: cleanText(await response.text()) };
+      throw mapHttpError(response, payload, 'audio download');
+    }
+    const length = Number(response.headers.get('content-length') || 0);
+    if (length > MAX_AUDIO_DOWNLOAD_BYTES) throw new LabsError(502, 'audio_too_large', 'Generated audio exceeds 50 MiB');
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length === 0 || bytes.length > MAX_AUDIO_DOWNLOAD_BYTES) {
+      throw new LabsError(502, 'audio_too_large', 'Generated audio is empty or exceeds 50 MiB');
+    }
+    const detected = sniffAudio(bytes);
+    const declared = String(response.headers.get('content-type') || '').split(';', 1)[0].toLowerCase();
+    if (!AUDIO_TYPES.has(declared) && !detected) {
+      throw new LabsError(502, 'invalid_audio_content', 'Audio endpoint did not return audio data');
+    }
+    return { bytes, contentType: detected || (AUDIO_TYPES.has(declared) ? declared : 'audio/mpeg') };
   }
 }
