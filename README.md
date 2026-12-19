@@ -77,7 +77,7 @@ npm run check
 
 公开模型：
 
-> 出图清晰度：代理会在每次提示词后自动追加「最高可用像素 + 最大清晰度」要求（sharp focus、fine detail、clean edges、no blur/noise/compression artifacts/upscaling）。上游 Labs 目前只接受 `aspectRatio`，最终像素仍以上游返回为准。
+> 出图分辨率：提示词原样透传，不追加任何分辨率 / 清晰度要求；上游 Labs 目前只接受 `aspectRatio`，最终像素仍以上游返回为准。
 
 | 对外模型 | Labs 上游 ID |
 |---|---|
