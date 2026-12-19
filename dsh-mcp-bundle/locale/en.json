@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Labs image, voice & transcription (MCP)",
+    "description": "Bridges MAI Labs image generation, voice synthesis, and speech-to-text over a local stdio MCP server.",
+    "detail": "docs/DETAIL.md"
+  }
+}

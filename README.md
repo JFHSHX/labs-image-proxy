@@ -1,13 +1,14 @@
 # labs-image-proxy
 
-把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API，并支持 [MAI-Voice-2.1](https://labs.microsoft.ai/?model=mai-voice-2-1) 的网页语音合成。
+把 [MAI Labs](https://labs.microsoft.ai/?model=mai-image-2-7) 的图像生成网页流程适配为本地 OpenAI 兼容图像 API，并支持 [MAI-Voice-2.1](https://labs.microsoft.ai/?model=mai-voice-2-1) 网页语音合成与 [MAI-Transcribe-2.5](https://labs.microsoft.ai/?model=mai-transcribe-2-5) 语音转文字。
 
 - Node.js 22+，原生 ESM，零 npm 运行时依赖。
 - 文生图、最多 4 张参考图的图生图。
 - 语音合成（MAI-Voice-2.1），URL / `b64_json` 输出。
+- 语音转文字（MAI-Transcribe-2.5），`/v1/audio/transcriptions` 兼容 OpenAI Whisper 用法。
 - URL / `b64_json` 输出，可选本地 Bearer 鉴权。
 - 默认仅监听 `127.0.0.1:8789`，不使用无头浏览器。
-- DSH 接入：stdio MCP 服务 `mcp/server.mjs` + Cordis bundle `@local/labs-mcp`，注册 4 个 `mcp__labs__*` 工具。
+- DSH 接入：stdio MCP 服务 `mcp/server.mjs` + Cordis bundle `@local/labs-mcp`，注册 5 个 `mcp__labs__*` 工具。
 
 > **登录要求（已实测）**：Labs 图像生成需要有效登录态。匿名创建会话返回 HTTP 401，公开配置里的 `viewer.canCall=true` 不代表匿名生成权限。
 >
@@ -46,13 +47,14 @@ Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享
 | `LABS_SESSION_POLL_SECONDS` | `15` | 监听间隔 |
 | `LABS_KEEPALIVE_MINUTES` | `20` | 探测/保活间隔（只能观察，实测不能真正续期） |
 
-语音相关环境变量（插件 / MCP 工具读取，非网关必需）：
+语音与转写相关环境变量（插件 / MCP 工具读取，非网关必需）：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `LABS_VOICE_MODEL` | `labs-mai-voice-2.1` | 默认语音模型 |
 | `LABS_VOICE` | `en-US-Harper` | 默认音色（MAI Voice 2.1 标签 `[voice_style]` 的 voice 部分） |
 | `LABS_STYLE` | `neutral` | 默认风格（同一个标签的 Style 部分） |
+| `LABS_TRANSCRIBE_MODEL` | `labs-mai-transcribe-2.5` | 默认转写模型 |
 
 ## 启动与检查
 
@@ -73,6 +75,7 @@ npm run check
 | `POST /v1/images/generations` | 文生图 |
 | `POST /v1/images/edits` | 图生图，multipart 或 JSON |
 | `POST /v1/audio/speech` | 语音合成，模型固定为 `labs-mai-voice-2.1` |
+| `POST /v1/audio/transcriptions` | 语音转文字，模型固定为 `labs-mai-transcribe-2.5`，multipart 或 JSON |
 | `GET /session` | 登录态快照（`state` / cookie 元数据，不含值） |
 | `POST /session/refresh` | 热替换 cookie：body `{ cookie, source?, persist? }`，并立即探测一次 |
 
@@ -85,8 +88,9 @@ npm run check
 | `labs-mai-image-2.7`（默认） | `mai-image-2-7` |
 | `labs-mai-image-2.7-flash` | `mai-image-2-7-flash` |
 | `labs-mai-voice-2.1` | `mai-voice-2-1` |
+| `labs-mai-transcribe-2.5` | `mai-transcribe-2-5` |
 
-语音合成模型只有 `labs-mai-voice-2.1`，对应上游 `mai-voice-2-1`；网关拒绝其他模型，避免把语音请求发给图像模型。
+语音合成模型只有 `labs-mai-voice-2.1`，对应上游 `mai-voice-2-1`；网关拒绝其他模型，避免把语音请求发给图像模型。转写同理，只接受 `labs-mai-transcribe-2.5`。
 
 文生图示例：
 
@@ -122,6 +126,31 @@ node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"
 
 可用音色与风格见 [上游协议记录](docs/upstream-protocol.md) 的语音章节；完整使用指南见 [MAI Voice 2.1 使用指南](docs/voice-usage.md)。
 
+### 语音转文字
+
+`POST /v1/audio/transcriptions` 兼容 OpenAI Whisper 接口，接受两种请求：
+
+- **multipart/form-data**：`file` 字段（MP3 或 WAV，≤10 MiB），可带 `model`、`diarize`、`hotwords`、`transcript_mode`、`response_format`
+- **JSON**：`file` 为 data URL（`data:audio/wav;base64,...`）或裸 Base64，可带 `file_name`、`model`、`diarize`、`hotwords`、`transcript_mode`、`response_format`
+
+参数：`transcript_mode` 为 `verbatim`（默认，逐字转写）或 `clean`（整理版）；`diarize: true` 开启说话人分离；`hotwords`（≤1000 字符）提升专有名词识别；`response_format` 为 `json`（默认，返回 `text`）、`verbose_json`（另含 segments / rich_transcription）或 `text`（纯文本）。
+
+调用一次转写时，实际上游依次为：
+
+1. `conversations.create`（title 为 `Audio transcription - <日期>`）
+2. `conversations.addAudioPromptAndInitResponse`（音频 Base64 + MIME + 文件名）
+3. `/api/chat/stream`（带 `transcribeOptions`；不走 share/download，文本直接从 SSE 收集）
+
+> **首次使用需同意一次语音生物识别声明**：上游对音频上传要求确认 biometric/consent notice（图像与语音合成不需要）。在网页上传任意音频并点「Continue」，或带 Cookie 运行 `node scripts/accept-audio-consent.js` 同意一次即可；代理不会自动代为接受。
+
+语音转文字示例（用前面语音合成生成的 wav 作输入）：
+
+```bash
+node -e 'const fs=require("fs");const b=fs.readFileSync("/sdcard/Download/DSH-Go/labs-voice-mcp-test.wav").toString("base64");fetch("http://127.0.0.1:8789/v1/audio/transcriptions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({file:"data:audio/wav;base64,"+b,file_name:"test.wav"})}).then(r=>r.json()).then(console.log)'
+```
+
+完整使用文档见 [MAI-Transcribe-2.5 使用指南](docs/transcribe-usage.md) 与 [零基础教程](docs/TUTORIAL.md)。
+
 ## 登录保活与换 cookie
 
 Labs 登录是 Azure App Service Easy Auth 的不透明 session（实测约 7–8 小时有效，浏览器关闭即掉，设备码 / `/.auth/login/aad` / `/.auth/refresh` 都无法脚本化续期）。代理内置维护层：每 20 分钟用 `GET /.auth/me` 探测一次，每 15 秒监视一次导出的 cookie 文件，发现变化就自动应用到内存并写回 `.env`，全程不重启、不手改文件；也可用 `POST /session/refresh` 或 `node scripts/refresh-cookie.js <导出文件>` 手动推送。细节与实测结论见 [登录保活流程](docs/session-maintenance.md)。
@@ -143,7 +172,7 @@ Labs 登录是 Azure App Service Easy Auth 的不透明 session（实测约 7–
 
 - 未配置或 Cookie 失效：401 `authentication_required`。
 - 登录外的法律、年龄或图片同意步骤：403 `labs_access_forbidden`，请在浏览器完成后重试。
-- 参考附件触发生物识别告知未确认：451 `labs_biometric_notice_required`，请先在浏览器完成 biometric/consent notice 后重试；代理不会代为接受。
+- 参考附件触发生物识别告知未确认：451 `labs_biometric_notice_required`，请先在浏览器完成 biometric/consent notice 后重试（语音上传也可主动运行 `node scripts/accept-audio-consent.js` 一次性同意）；代理不会自动代为接受。
 - 原始 artifact 下载返回 403 时，若分享创建或分享详情也失败，会返回明确的 `share` 阶段错误。
 - 上游限流：429 `rate_limited`，保留可用的 `Retry-After`。
 - 不会自动登录，不绕过验证码、年龄门、法律确认或限流。
@@ -153,18 +182,20 @@ Labs 登录是 Azure App Service Easy Auth 的不透明 session（实测约 7–
 
 ## DSH 接入（MCP，当前方式）
 
-DSH App 通过 stdio MCP 服务接入本代理：`mcp/server.mjs` 复用 `dsh-go-plugin/lib/` 的工具实现，注册 4 个工具（在 App 里以 `mcp__labs__*` 出现）：
+DSH App 通过 stdio MCP 服务接入本代理：`mcp/server.mjs` 复用 `dsh-go-plugin/lib/` 的工具实现，注册 5 个工具（在 App 里以 `mcp__labs__*` 出现）：
 
 | 工具 | 说明 |
 |---|---|
 | `labs_image_generate` | 文生图 / 参考图生图（最多 4 张参考图），PNG 保存到 `/sdcard/Download/DSH-Go` |
 | `labs_voice_generate` | 文本转语音（MAI-Voice-2.1），音频保存到同一目录 |
+| `labs_transcribe` | 语音转文字（MAI-Transcribe-2.5），传入本地 MP3/WAV 路径（≤10 MiB），返回转写文本 |
 | `labs_find_inspiration` | 本地灵感库检索（435 手绘风格 + 541 GPT Image 2 案例 + 封面合成器） |
 | `labs_status` | 网关健康检查、Cookie 配置状态与默认模型参数 |
 
 - `dsh-mcp-bundle/` 是 Cordis bundle `@local/labs-mcp`，通过官方 `@deepseek-ai/dsh-mcp-client` 以 stdio 拉起服务；已装入 web profile（`link:` 指向本目录），安装即生效，无需重启。重建 bundle：`bash mcp/make-bundle.sh`。
 - 首次调用工具时自动执行 `./start.sh` 拉起网关（`127.0.0.1:8789`）。
 - Cookie 过期时：浏览器重新登录 labs.microsoft.ai 并导出 Cookie 到 `/sdcard/ans/Cookie.txt`（网关自动读取），或运行 `node scripts/refresh-cookie.js <导出文件>`。
+- 转写工具首次使用前需同意一次语音生物识别声明：`node scripts/accept-audio-consent.js`（或在网页上传任意音频并点「继续」）。
 - MCP 服务依赖 `@modelcontextprotocol/server`（node_modules 已装 2.2.0，未写入 package.json；缺失时 `npm i @modelcontextprotocol/server`）。网关本身仍零依赖。
 - 工具参数与返回值的完整说明见 [dsh-go-plugin/README.md](dsh-go-plugin/README.md)。
 

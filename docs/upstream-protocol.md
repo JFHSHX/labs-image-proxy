@@ -145,10 +145,44 @@ GET /api/share/<shareId>
 - `downloadAudio()` 支持 `data:` 音频、外部 HTTPS 音频下载，限制 50 MiB，并按 `sniffAudio()` 校验 RIFF/WAVE、`fLaC`、`OggS`、EBML、`ftyp`、ID3/MPEG、ADTS。私有 `/api/artifacts/...` 对 API 请求返回 403，因此下载前必须先分享。
 - 网关 `/v1/audio/speech` 默认 `response_format: 'mp3'`，`url` 返回分享后的音频地址，`b64_json` 行为与 `mp3` 相同。2026-12-12 实测真实语音：创建 conversation → chat/stream SSE audio → `POST /api/share` → `GET /api/share/<id>` → 下载 `/api/shared-artifacts/...`，成功保存 WAV。
 
+## 语音转文字（MAI-Transcribe-2.5，`mai-transcribe-2-5`）
+
+### 前端静态代码结论（2026-12-19 分析 `?model=mai-transcribe-2-5` 页面 chunk）
+
+- `/api/config` 的 `defaultModel` 已切换为 `mai-transcribe-2-5`；模型条目 `{id:"mai-transcribe-2-5", endpoint:"direct-transcribe", supportsContext:true, transcriptModeDefault:"verbatim", ui:{transcribeRichResults:true, transcribeExamplesV2:true, transcribeTranscriptMode:"verbatim"}}`。另有 `mai-transcribe-2`（`supportsLiveTranscription`，挂在 2.5 下）走 `/api/transcribe/live-token` WebSocket 实时转写，**本代理未实现**。
+- 会话 title 为 `Audio transcription – <en-US 日期>`；UI 侧用户消息文本是 `[Audio: <文件名>]`。
+- 音频通过 tRPC `conversations.addAudioPromptAndInitResponse` 提交：`{conversationId, modelId, audioBase64, audioMimeType, audioFileName, lastMessageId}` → 返回 `{userMessage, modelMessage}`，`modelMessage.id` 即 pendingModelMessageId。
+- `POST /api/chat/stream` 请求体 `{conversationId, modelId, pendingModelMessageId, isFirstMessage, transcribeOptions?}`：**不带** `generateImage` / `aspectRatio` / `userLocation`（与语音不同，转写连 userLocation 都没有）。
+- `transcribeOptions` 仅在用户设置时携带：`{diarize:true}?`、`{hotwords:"<trimmed>"}?`、`{transcriptMode:"verbatim"|"clean"}?`（mode 字段仅当 `ui.transcribeTranscriptMode` 存在时发送）。
+- SSE 数据形态比图像/语音多：`{transcription_segments:[...]}`（分段）、`{rich_transcription:{utterances:[...]}}`（富转写）、`{type:"text",delta:"...",finish_reason?}`（增量文本）、OpenAI 风格 `choices[0].delta.content` + `delta.annotations`（引用）；`[DONE]` 结束。**不需要 share/download**，文本直接从流收集。
+- 前端限制：MIME 仅 `audio/mpeg`、`audio/mp3`、`audio/wav`、`audio/x-wav`；大小上限 `0xa00000` = 10 MiB（超限提示 audioTooLarge）；麦克风录音重编码为 16-bit PCM WAV（≤16 kHz 单声道则原样直传）；文件选择器 accept `.mp3,.wav`。
+- **生物识别声明**：转写页先调 `ensureConsent("audio-upload")`。`GET /api/biometric-consent?kind=audio-upload` 返回 `{needed, jurisdiction, copyVersion}`；`POST /api/biometric-consent {kind}` 记录同意（无 CSRF token）。2026-12-19 实测当前账号：`audio-upload` 与 `audio-record` `needed:true`（jurisdiction EU_PLUS），`image-upload` `needed:false`——这就是图像/语音合成能直接用而转写首用返回 451 的原因。
+
+### 本代理发送的形态
+
+```json
+{"0":{"title":"Audio transcription - Dec 19, 2026","modelId":"mai-transcribe-2-5"}}
+```
+
+```json
+{"0":{"conversationId":"<id>","modelId":"mai-transcribe-2-5","audioBase64":"<base64>","audioMimeType":"audio/wav","audioFileName":"test.wav","lastMessageId":null}}
+```
+
+```json
+{"conversationId":"<id>","modelId":"mai-transcribe-2-5","pendingModelMessageId":"<modelMessage.id>","isFirstMessage":true,"transcribeOptions":{"transcriptMode":"verbatim"}}
+```
+
+### 已实现行为
+
+- `src/labs-client.js` 的 `transcribe({audio, model, diarize, hotwords, transcriptMode})`：校验 ≤10 MiB 且 MIME 属于 `audio/mpeg|audio/mp3|audio/wav|audio/x-wav`（嗅探兜底），走上述三条上游调用，SSE 收集 segments / richTranscription / 增量文本 / 引用，返回 `{text, segments?, richTranscription?, citations?, model, requestId?}`；空结果按 502 `no_transcript_returned` / `incomplete_stream` 区分。
+- 网关 `POST /v1/audio/transcriptions`：multipart（`file` 字段）与 JSON（data URL / 裸 base64 + `file_name`）双形态；`response_format` 支持 `json`（默认）、`verbose_json`（附 segments / rich_transcription / citations）、`text`（纯文本）；模型固定 `labs-mai-transcribe-2.5`。
+- 同意声明不自动代 accept：提供一次性脚本 `scripts/accept-audio-consent.js`（GET 状态 → 需要时 POST 同意，等价网页点「Continue」），由用户自己运行。
+- 2026-12-19 闭环状态：网关→上游全链路已实现并通过离线测试（67/67）；真实转写待用户同意 audio-upload 声明后复测。
+
 ## 同意与错误处理
 
 - 401：更新 Cookie。
 - 403：在浏览器完成登录、法律/年龄或图片上传同意，不自动代为接受。
-- 451：参考附件需要 biometric/consent notice；先在浏览器完成，不自动代为接受。
+- 451：参考附件需要 biometric/consent notice；先在浏览器完成（音频上传可运行 `node scripts/accept-audio-consent.js` 一次性同意），不自动代为接受。
 - 429：遵守 `Retry-After` 与页面额度，不重试轰炸。
 - 空 SSE、无图片、页面或响应结构改变：返回明确上游错误，不伪造成成功。
