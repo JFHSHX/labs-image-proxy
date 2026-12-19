@@ -1,7 +1,7 @@
 # MAI Voice 2.1 使用指南
 
-适用：本地 `labs-image-proxy` 网关 + dsh-go 插件工具 `labs_voice_generate`。
-当前状态：真实语音生成/保存已实测；离线测试 38/38 通过；Git 已同步到提交 `22497d4`。
+适用：本地 `labs-image-proxy` 网关 + `labs_voice_generate` 工具（DSH MCP 或 dsh-go 原生插件）。
+当前状态：真实语音生成/保存已实测；离线测试通过（`node --test test/*.test.js`）。
 
 ## 1. 快速开始
 
@@ -38,7 +38,7 @@ curl -s http://127.0.0.1:8789/healthz
 
 | 参数 | 必填 | 说明 |
 |---|---:|---|
-| `text` | 是 | 要朗读的文本，插件上限 8000 字符 |
+| `text` | 是 | 要朗读的文本，工具上限 8000 字符 |
 | `voice` | 否 | 音色；默认取环境变量或配置，常见默认 `en-US-Harper` |
 | `style` | 否 | 语气/风格；默认 `neutral` |
 | `model` | 否 | 默认 `labs-mai-voice-2.1` |
@@ -83,7 +83,7 @@ MAI Voice 2.1 的音色和语气会拼成文本前缀发送给 Labs：
 
 ## 4. 直接调用网关
 
-插件内部请求的是 `POST /v1/audio/speech`。你也可以直接调用：
+工具内部请求的是 `POST /v1/audio/speech`。你也可以直接调用：
 
 ```bash
 node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({model:"labs-mai-voice-2.1",input:"你好，这是 MAI Voice 2.1 测试",voice:"zh-CN-Mei",style:"neutral",response_format:"b64_json"})}).then(r=>r.json()).then(r=>console.log(r.data[0].format,r.data[0].b64_json.length))'

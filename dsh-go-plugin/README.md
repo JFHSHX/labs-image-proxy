@@ -2,6 +2,8 @@
 
 dsh-go 原生小插件：在手机 App 里调用本机的 [labs-image-proxy](../README.md)。
 
+> **状态（2026-12-19）**：DSH 接入已迁移到 MCP bundle [`@local/labs-mcp`](../dsh-mcp-bundle/docs/DETAIL.md)，本插件已从 App profile 摘除。`lib/` 代码仍是 MCP 服务 [`mcp/server.mjs`](../mcp/server.mjs) 的工具实现；下方安装方式保留为备用（需要原生胶囊 / 面板 UI 时使用）。
+
 - 输入框上方胶囊：**出图**（读取当前输入框草稿，生成后复制图片 Markdown，不自动发送）。
 - 输入框上方状态条：**出图面板**（点一下打开面板）。
 - 面板：显示本地代理状态、模型、最近一次提示词和生成的图片。
