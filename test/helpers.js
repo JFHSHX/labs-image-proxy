@@ -101,7 +101,8 @@ export async function startFakeLabs(t, handlers = {}) {
         return;
       }
       if (url.pathname === '/api/trpc/conversations.addPromptAndInitResponse'
-          || url.pathname === '/api/trpc/conversations.addImagePromptAndInitResponse') {
+          || url.pathname === '/api/trpc/conversations.addImagePromptAndInitResponse'
+          || url.pathname === '/api/trpc/conversations.addAudioPromptAndInitResponse') {
         if (handlers.init) await handlers.init(context);
         else sendJson(res, 200, trpcData({ modelMessage: { id: 'pending-offline' } }));
         return;

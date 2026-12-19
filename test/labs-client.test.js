@@ -328,3 +328,72 @@ test('LabsClient trpcGet unwraps data', async (t) => {
   const data = await client.trpcGet('example.get', { id: 1 });
   assert.deepEqual(data, { ok: true });
 });
+
+test('LabsClient transcribe posts audio and parses transcript SSE', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"type":"text","delta":"你好，","finish_reason":null}\r\ndata: {"type":"text","delta":"世界。","finish_reason":"stop"}\r\ndata: {"transcription_segments":[{"text":"你好，世界。"}]}\r\ndata: [DONE]\r\n');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const result = await client.transcribe({
+    audio: { bytes: WAV_BYTES, mimeType: 'audio/wav', fileName: 'test.wav' },
+    model: 'labs-mai-transcribe-2.5',
+    diarize: true,
+    hotwords: 'labs proxy',
+    transcriptMode: 'clean',
+  });
+
+  assert.equal(result.text, '你好，世界。');
+  assert.deepEqual(result.segments, [{ text: '你好，世界。' }]);
+  assert.equal(result.model, 'labs-mai-transcribe-2.5');
+
+  const create = upstream.requests.find((item) => item.path === '/api/trpc/conversations.create');
+  assert.match(create.json[0].title, /^Audio transcription - /);
+  assert.equal(create.json[0].modelId, 'mai-transcribe-2-5');
+
+  const init = upstream.requests.find((item) => item.path.endsWith('/conversations.addAudioPromptAndInitResponse'));
+  assert.deepEqual(init.json, {
+    0: {
+      conversationId: 'conversation-offline',
+      modelId: 'mai-transcribe-2-5',
+      audioBase64: WAV_BYTES.toString('base64'),
+      audioMimeType: 'audio/wav',
+      audioFileName: 'test.wav',
+      lastMessageId: null,
+    },
+  });
+
+  const stream = upstream.requests.find((item) => item.path === '/api/chat/stream');
+  assert.equal(stream.json.modelId, 'mai-transcribe-2-5');
+  assert.equal(stream.json.pendingModelMessageId, 'pending-offline');
+  assert.equal(stream.json.isFirstMessage, true);
+  assert.equal(stream.json.generateImage, undefined);
+  assert.equal(stream.json.aspectRatio, undefined);
+  assert.equal(stream.json.userLocation, undefined);
+  assert.deepEqual(stream.json.transcribeOptions, { diarize: true, hotwords: 'labs proxy', transcriptMode: 'clean' });
+  assert.equal(upstream.requests.some((item) => item.path === '/api/share'), false);
+});
+
+test('LabsClient transcribe validates audio before upstream', async () => {
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: 'http://127.0.0.1:9', timeout: 5000 });
+
+  await assert.rejects(client.transcribe({}), (error) => {
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'invalid_audio');
+    return true;
+  });
+
+  await assert.rejects(client.transcribe({ audio: { bytes: Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), mimeType: 'audio/webm' } }), (error) => {
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'invalid_audio_type');
+    return true;
+  });
+
+  await assert.rejects(client.transcribe({ audio: { bytes: Buffer.alloc(11 * 1024 * 1024, 1) } }), (error) => {
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'audio_too_large');
+    return true;
+  });
+});

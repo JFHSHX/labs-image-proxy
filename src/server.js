@@ -2,8 +2,10 @@ import http from 'node:http';
 
 import {
   DEFAULT_MODEL,
+  DEFAULT_TRANSCRIBE_MODEL,
   DEFAULT_VOICE_MODEL,
   models as registryModels,
+  isTranscribeModel,
   isVoiceModel,
   normalizeModel,
   resolveModel,
@@ -134,6 +136,194 @@ function speechParameters(input) {
     style: voiceTag(input?.style, 'style', 'neutral'),
     responseFormat,
   };
+}
+
+const MAX_TRANSCRIBE_AUDIO_BYTES = 10 * 1024 * 1024;
+const TRANSCRIBE_TYPES = new Set(['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav']);
+
+function selectedTranscribeModel(value) {
+  const candidate = value === undefined || value === null || String(value).trim() === ''
+    ? DEFAULT_TRANSCRIBE_MODEL
+    : value;
+  const model = selectedModel(candidate);
+  if (!isTranscribeModel(model)) {
+    throw badRequest('/v1/audio/transcriptions requires labs-mai-transcribe-2.5', 'model', 'invalid_model');
+  }
+  return model;
+}
+
+function sniffTranscribeType(bytes) {
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+      && bytes.subarray(8, 12).toString('ascii') === 'WAVE') {
+    return 'audio/wav';
+  }
+  if (bytes.length >= 3 && bytes.subarray(0, 3).equals(Buffer.from([0x49, 0x44, 0x33]))) return 'audio/mpeg';
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'audio/mpeg';
+  return '';
+}
+
+function decodeBase64Audio(value) {
+  const compact = value.replace(/[\t\n\r ]/g, '');
+  const valid = compact.length > 0
+    && compact.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(compact);
+  if (!valid) throw badRequest('file contains invalid base64 data', 'file', 'invalid_audio');
+  return Buffer.from(compact, 'base64');
+}
+
+function resolveAudioFile(bytes, contentType, filename) {
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
+    throw badRequest('file must contain audio data', 'file', 'missing_file');
+  }
+  if (bytes.length > MAX_TRANSCRIBE_AUDIO_BYTES) {
+    throw badRequest('file exceeds the 10 MiB limit for transcription', 'file', 'audio_too_large');
+  }
+  const declared = String(contentType ?? '').split(';', 1)[0].trim().toLowerCase();
+  const detected = sniffTranscribeType(bytes);
+  const mimeType = TRANSCRIBE_TYPES.has(declared) ? declared : detected;
+  if (!mimeType) {
+    throw badRequest('file must be an MP3 or WAV audio file (audio/mpeg or audio/wav)', 'file', 'invalid_audio_type');
+  }
+  const base = String(filename ?? '').split('/').pop().trim().slice(0, 120);
+  const fileName = base !== '' ? base : 'audio.' + (mimeType === 'audio/wav' ? 'wav' : 'mp3');
+  return { bytes, mimeType, fileName };
+}
+
+function decodeJsonAudio(value) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw badRequest('file must be a data URL or base64 string', 'file', 'invalid_audio');
+  }
+  const input = value.trim();
+  if (!/^data:/i.test(input)) {
+    return resolveAudioFile(decodeBase64Audio(input), '', '');
+  }
+  const comma = input.indexOf(',');
+  if (comma === -1) throw badRequest('file contains an invalid data URL', 'file', 'invalid_audio');
+  const metadata = input.slice(5, comma).split(';');
+  const contentType = metadata.shift().toLowerCase();
+  if (!/^audio\/[a-z0-9!#$&^_.+-]+$/i.test(contentType)) {
+    throw badRequest('Data URL audio content type must be audio/*', 'file', 'invalid_audio');
+  }
+  const isBase64 = metadata.at(-1)?.toLowerCase() === 'base64';
+  if (!isBase64) throw badRequest('file data URL must be base64 encoded', 'file', 'invalid_audio');
+  return resolveAudioFile(decodeBase64Audio(input.slice(comma + 1)), contentType, '');
+}
+
+function transcriptModeValue(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  const mode = String(value).trim().toLowerCase();
+  if (mode !== 'verbatim' && mode !== 'clean') {
+    throw badRequest("transcript_mode must be 'verbatim' or 'clean'", 'transcript_mode');
+  }
+  return mode;
+}
+
+function booleanField(value, param) {
+  if (value === undefined || value === null || value === '') return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+    if (lower === 'false' || lower === '0' || lower === 'no') return false;
+  }
+  throw badRequest(param + ' must be a boolean', param);
+}
+
+function transcribeParameters(input, resolvedAudio) {
+  let audio;
+  if (resolvedAudio) {
+    audio = resolvedAudio;
+  } else {
+    audio = decodeJsonAudio(input?.file ?? input?.audio);
+    const name = typeof input?.file_name === 'string' ? input.file_name.trim() : '';
+    if (name !== '') audio = resolveAudioFile(audio.bytes, audio.mimeType, name);
+  }
+  const mode = transcriptModeValue(input?.transcript_mode ?? input?.transcriptMode);
+  let hotwords;
+  const hotwordsRaw = input?.hotwords;
+  if (hotwordsRaw !== undefined && hotwordsRaw !== null && String(hotwordsRaw).trim() !== '') {
+    hotwords = String(hotwordsRaw).trim();
+    if ([...hotwords].length > 1000) throw badRequest('hotwords exceeds 1000 characters', 'hotwords');
+  }
+  const responseFormat = input?.response_format === undefined ? 'json' : input.response_format;
+  if (!['json', 'verbose_json', 'text'].includes(responseFormat)) {
+    throw badRequest('response_format must be json, verbose_json, or text', 'response_format');
+  }
+  return {
+    audio,
+    model: selectedTranscribeModel(input?.model),
+    diarize: booleanField(input?.diarize ?? input?.diarization, 'diarize'),
+    ...(hotwords ? { hotwords } : {}),
+    ...(mode ? { transcriptMode: mode } : {}),
+    responseFormat,
+  };
+}
+
+function transcribeMultipartParameters(parts) {
+  const fields = {};
+  const scalarFields = new Set(['model', 'diarize', 'diarization', 'hotwords', 'transcript_mode', 'response_format']);
+  let audio;
+  for (const part of parts) {
+    if (part.name === 'file' || part.hasFilename) {
+      if (audio) throw badRequest('Multipart file field must not be repeated', part.name);
+      audio = resolveAudioFile(Buffer.from(part.data), part.contentType, part.filename);
+      continue;
+    }
+    if (!scalarFields.has(part.name)) continue;
+    if (Object.hasOwn(fields, part.name)) {
+      throw badRequest('Multipart field must not be repeated: ' + part.name, part.name);
+    }
+    fields[part.name] = part.data.toString('utf8');
+  }
+  if (!audio) throw badRequest('A file part is required for transcription', 'file', 'missing_file');
+  return transcribeParameters(fields, audio);
+}
+
+async function upstreamTranscribe(client, parameters) {
+  if (typeof client.transcribe !== 'function') {
+    throw new HttpError(501, 'Transcription support is not available in this gateway client', {
+      type: 'upstream_error',
+      code: 'transcribe_support_unavailable',
+    });
+  }
+
+  let result;
+  try {
+    result = await client.transcribe({
+      audio: parameters.audio,
+      model: parameters.model,
+      diarize: parameters.diarize,
+      hotwords: parameters.hotwords,
+      transcriptMode: parameters.transcriptMode,
+    });
+  } catch (error) {
+    asUpstreamHttpError(error, 'Transcription request failed', 'upstream_transcribe_failed');
+  }
+
+  if (!result || typeof result.text !== 'string') {
+    throw new HttpError(502, 'Transcription service returned an invalid result', {
+      type: 'upstream_error',
+      code: 'invalid_upstream_response',
+    });
+  }
+
+  let responseModel = result.model ?? parameters.model;
+  try {
+    responseModel = normalizeModel(responseModel);
+  } catch {
+    // Preserve a client-supplied model label if it is outside the local registry.
+  }
+
+  const response = { text: result.text, model: responseModel };
+  if (parameters.responseFormat === 'verbose_json') {
+    if (Array.isArray(result.segments) && result.segments.length > 0) response.segments = result.segments;
+    if (result.richTranscription && typeof result.richTranscription === 'object') {
+      response.rich_transcription = result.richTranscription;
+    }
+    if (Array.isArray(result.citations) && result.citations.length > 0) response.citations = result.citations;
+  }
+  if (result.requestId !== undefined) response.request_id = result.requestId;
+  return response;
 }
 
 function audioFormatName(contentType) {
@@ -535,7 +725,7 @@ async function handleRequest(req, res, client, expectedApiKey, session) {
   }
 
   const allowedMethod = pathname === '/v1/models' ? 'GET'
-    : ['/v1/images/generations', '/v1/images/edits', '/v1/audio/speech'].includes(pathname) ? 'POST'
+    : ['/v1/images/generations', '/v1/images/edits', '/v1/audio/speech', '/v1/audio/transcriptions'].includes(pathname) ? 'POST'
       : null;
   if (!allowedMethod) {
     throw new HttpError(404, 'Not found', { code: 'not_found' });
@@ -556,6 +746,22 @@ async function handleRequest(req, res, client, expectedApiKey, session) {
     const input = await readJsonObject(req);
     const parameters = speechParameters(input);
     sendJson(res, 200, await upstreamSpeech(client, parameters));
+    return;
+  }
+
+  if (pathname === '/v1/audio/transcriptions') {
+    const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+    const parameters = contentType.startsWith('multipart/form-data')
+      ? transcribeMultipartParameters(await readMultipart(req))
+      : transcribeParameters(await readJsonObject(req));
+    const result = await upstreamTranscribe(client, parameters);
+    if (parameters.responseFormat === 'text') {
+      const body = Buffer.from(result.text, 'utf8');
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'content-length': body.length });
+      res.end(body);
+      return;
+    }
+    sendJson(res, 200, result);
     return;
   }
 
