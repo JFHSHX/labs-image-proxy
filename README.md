@@ -7,10 +7,11 @@
 - 语音合成（MAI-Voice-2.1），URL / `b64_json` 输出。
 - URL / `b64_json` 输出，可选本地 Bearer 鉴权。
 - 默认仅监听 `127.0.0.1:8789`，不使用无头浏览器。
+- DSH 接入：stdio MCP 服务 `mcp/server.mjs` + Cordis bundle `@local/labs-mcp`，注册 4 个 `mcp__labs__*` 工具。
 
 > **登录要求（已实测）**：Labs 图像生成需要有效登录态。匿名创建会话返回 HTTP 401，公开配置里的 `viewer.canCall=true` 不代表匿名生成权限。
 >
-> **验证状态**：2026-12-05 已用配置的登录 Cookie 完成真实生成，文生图成功下载 1024×1024 PNG；图生图请求 `16:9` 成功下载 1360×768 PNG。详见 [协议记录](docs/upstream-protocol.md)。
+> **验证状态**：2026-12-05 已用配置的登录 Cookie 完成真实生成，文生图成功下载 1024×1024 PNG；图生图请求 `16:9` 成功下载 1360×768 PNG；2026-12-19 刷新 Cookie 后经 MCP 链路复测，真实出图成功。详见 [协议记录](docs/upstream-protocol.md)。
 
 ## 配置
 
@@ -45,7 +46,7 @@ Cookie 是登录凭据。不要发到聊天、提交 Git、写入日志或分享
 | `LABS_SESSION_POLL_SECONDS` | `15` | 监听间隔 |
 | `LABS_KEEPALIVE_MINUTES` | `20` | 探测/保活间隔（只能观察，实测不能真正续期） |
 
-语音相关环境变量（dsh-go 插件读取，非网关必需）：
+语音相关环境变量（插件 / MCP 工具读取，非网关必需）：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
@@ -150,9 +151,28 @@ Labs 登录是 Azure App Service Easy Auth 的不透明 session（实测约 7–
 - 请求体限 20 MiB，图片下载限 25 MiB，并检查图片类型、重定向和明显的私网地址。
 - Labs 是实验性预览服务，网页协议可能随时改变。不要把代理公开暴露到公网。
 
-## dsh-go 插件
+## DSH 接入（MCP，当前方式）
 
-`dsh-go-plugin/` 是一个本地 dsh-go 原生插件，用来在手机 App 里调用本代理，不需要把服务暴露到公网。
+DSH App 通过 stdio MCP 服务接入本代理：`mcp/server.mjs` 复用 `dsh-go-plugin/lib/` 的工具实现，注册 4 个工具（在 App 里以 `mcp__labs__*` 出现）：
+
+| 工具 | 说明 |
+|---|---|
+| `labs_image_generate` | 文生图 / 参考图生图（最多 4 张参考图），PNG 保存到 `/sdcard/Download/DSH-Go` |
+| `labs_voice_generate` | 文本转语音（MAI-Voice-2.1），音频保存到同一目录 |
+| `labs_find_inspiration` | 本地灵感库检索（435 手绘风格 + 541 GPT Image 2 案例 + 封面合成器） |
+| `labs_status` | 网关健康检查、Cookie 配置状态与默认模型参数 |
+
+- `dsh-mcp-bundle/` 是 Cordis bundle `@local/labs-mcp`，通过官方 `@deepseek-ai/dsh-mcp-client` 以 stdio 拉起服务；已装入 web profile（`link:` 指向本目录），安装即生效，无需重启。重建 bundle：`bash mcp/make-bundle.sh`。
+- 首次调用工具时自动执行 `./start.sh` 拉起网关（`127.0.0.1:8789`）。
+- Cookie 过期时：浏览器重新登录 labs.microsoft.ai 并导出 Cookie 到 `/sdcard/ans/Cookie.txt`（网关自动读取），或运行 `node scripts/refresh-cookie.js <导出文件>`。
+- MCP 服务依赖 `@modelcontextprotocol/server`（node_modules 已装 2.2.0，未写入 package.json；缺失时 `npm i @modelcontextprotocol/server`）。网关本身仍零依赖。
+- 工具参数与返回值的完整说明见 [dsh-go-plugin/README.md](dsh-go-plugin/README.md)。
+
+## dsh-go 原生插件（备用）
+
+> 2026-12-19 起 DSH 接入已迁移到上面的 MCP bundle，原生插件 `local-labs-image-proxy` 已从 App profile 摘除（避免将来版本修复后与 MCP 工具重名冲突）。`dsh-go-plugin/` 代码保留：`lib/` 仍是 MCP 服务的工具实现。
+
+`dsh-go-plugin/` 是一个本地 dsh-go 原生插件，用来在手机 App 里调用本代理，不需要把服务暴露到公网；需要原生 UI（出图胶囊、面板）时可重新安装：
 
 - 输入框上方胶囊：**出图**（读取当前输入框草稿，生成后复制图片 Markdown，不自动发送）。
 - 输入框上方状态条：**出图面板**（点一下打开面板）。
@@ -172,4 +192,4 @@ Agent 工具调用示例：让 Agent “用 labs_image_generate 生成一只站�
 
 ## 范围
 
-本项目提供独立反代，并附带一个 dsh-go 原生插件；不包含自动登录、无头浏览器或公网部署。
+本项目提供独立反代，附带 DSH MCP 接入（stdio 服务 + bundle）与一个备用的 dsh-go 原生插件实现；不包含自动登录、无头浏览器或公网部署。
