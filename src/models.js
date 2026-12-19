@@ -20,6 +20,13 @@ const MODEL_LIST = Object.freeze([
     created: 0,
     owned_by: "microsoft-ai",
   }),
+  Object.freeze({
+    id: "labs-mai-transcribe-2.5",
+    upstreamId: "mai-transcribe-2-5",
+    object: "model",
+    created: 0,
+    owned_by: "microsoft-ai",
+  }),
 ]);
 
 const ALIASES = new Map([
@@ -32,10 +39,14 @@ const ALIASES = new Map([
   ["labs-mai-voice-2.1", "mai-voice-2-1"],
   ["mai-voice-2-1", "mai-voice-2-1"],
   ["mai-voice-2.1", "mai-voice-2-1"],
+  ["labs-mai-transcribe-2.5", "mai-transcribe-2-5"],
+  ["mai-transcribe-2-5", "mai-transcribe-2-5"],
+  ["mai-transcribe-2.5", "mai-transcribe-2-5"],
 ]);
 
 export const DEFAULT_MODEL = "labs-mai-image-2.7";
 export const DEFAULT_VOICE_MODEL = "labs-mai-voice-2.1";
+export const DEFAULT_TRANSCRIBE_MODEL = "labs-mai-transcribe-2.5";
 export const DEFAULT_VOICE = "en-US-Harper";
 export const DEFAULT_STYLE = "neutral";
 
@@ -48,7 +59,7 @@ export function resolveModel(value) {
   const upstream = ALIASES.get(candidate);
   if (!upstream) {
     const error = new Error(
-      "Unknown model. Use labs-mai-image-2.7-flash, labs-mai-image-2.7, or labs-mai-voice-2.1.",
+      "Unknown model. Use labs-mai-image-2.7-flash, labs-mai-image-2.7, labs-mai-voice-2.1, or labs-mai-transcribe-2.5.",
     );
     error.status = 400;
     error.code = "invalid_model";
@@ -65,10 +76,19 @@ export function isVoiceModel(value) {
   }
 }
 
+export function isTranscribeModel(value) {
+  try {
+    return resolveModel(value) === "mai-transcribe-2-5";
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeModel(value) {
   const upstream = resolveModel(value);
   if (upstream === "mai-image-2-7-flash") return "labs-mai-image-2.7-flash";
   if (upstream === "mai-voice-2-1") return "labs-mai-voice-2.1";
+  if (upstream === "mai-transcribe-2-5") return "labs-mai-transcribe-2.5";
   return "labs-mai-image-2.7";
 }
 

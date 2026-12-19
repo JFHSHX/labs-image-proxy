@@ -16,10 +16,22 @@ import {
 function fakeClient(options = {}) {
   const calls = [];
   const downloadAudioCalls = [];
+  const transcribeCalls = [];
   return {
     calls,
     downloadAudioCalls,
+    transcribeCalls,
     authenticated: () => true,
+    async transcribe(parameters) {
+      transcribeCalls.push(parameters);
+      if (options.transcribeError) throw options.transcribeError;
+      return {
+        text: options.transcript ?? '你好，世界。',
+        model: 'mai-transcribe-2-5',
+        requestId: 'transcribe-offline-request',
+        ...(options.segments ? { segments: options.segments } : {}),
+      };
+    },
     async generate(parameters) {
       calls.push(parameters);
       if (options.generateError) throw options.generateError;
@@ -93,6 +105,7 @@ test('Gateway exposes health without auth and protects the model list', async (t
     'labs-mai-image-2.7-flash',
     'labs-mai-image-2.7',
     'labs-mai-voice-2.1',
+    'labs-mai-transcribe-2.5',
   ]);
 });
 
@@ -157,6 +170,127 @@ test('Gateway reports missing voice support when the client has no voice methods
   const response = await gatewayRequest(gateway.origin, '/v1/audio/speech', { input: 'no support' });
   assert.equal(response.status, 501);
   assert.equal(response.json.error.code, 'voice_support_unavailable');
+});
+
+test('Gateway transcribes JSON audio data URLs with fake client', async (t) => {
+  const client = fakeClient({ segments: [{ text: '你好，世界。' }] });
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+    file: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64'),
+    file_name: 'sample.wav',
+    diarize: true,
+    hotwords: 'labs proxy',
+    transcript_mode: 'clean',
+    response_format: 'verbose_json',
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.text, '你好，世界。');
+  assert.equal(response.json.model, 'labs-mai-transcribe-2.5');
+  assert.equal(response.json.request_id, 'transcribe-offline-request');
+  assert.deepEqual(response.json.segments, [{ text: '你好，世界。' }]);
+
+  assert.equal(client.transcribeCalls.length, 1);
+  const call = client.transcribeCalls[0];
+  assert.equal(call.model, 'mai-transcribe-2-5');
+  assert.equal(call.diarize, true);
+  assert.equal(call.hotwords, 'labs proxy');
+  assert.equal(call.transcriptMode, 'clean');
+  assert.ok(call.audio.bytes.equals(WAV_BYTES));
+  assert.equal(call.audio.mimeType, 'audio/wav');
+  assert.equal(call.audio.fileName, 'sample.wav');
+});
+
+test('Gateway transcribes multipart uploads and returns plain text', async (t) => {
+  const client = fakeClient({ transcript: 'plain text transcript' });
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const boundary = '----labsTestBoundary';
+  const body = Buffer.concat([
+    Buffer.from('--' + boundary + '\r\ncontent-disposition: form-data; name="file"; filename="clip.wav"\r\ncontent-type: audio/wav\r\n\r\n'),
+    WAV_BYTES,
+    Buffer.from('\r\n--' + boundary + '\r\ncontent-disposition: form-data; name="response_format"\r\n\r\ntext\r\n--' + boundary + '--\r\n'),
+  ]);
+  const response = await httpRequest(gateway.origin + '/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + TEST_API_KEY, 'content-type': 'multipart/form-data; boundary=' + boundary },
+    body,
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.text, 'plain text transcript');
+  assert.match(response.headers['content-type'], /^text\/plain/);
+});
+
+test('Gateway rejects invalid transcription parameters', async (t) => {
+  const client = fakeClient();
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const missingFile = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {});
+  assert.equal(missingFile.status, 400);
+  assert.equal(missingFile.json.error.code, 'invalid_audio');
+
+  const wrongModel = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+    file: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64'),
+    model: 'labs-mai-image-2.7',
+  });
+  assert.equal(wrongModel.status, 400);
+  assert.equal(wrongModel.json.error.code, 'invalid_model');
+
+  const badType = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+    file: 'data:audio/ogg;base64,' + PNG_BYTES.toString('base64'),
+  });
+  assert.equal(badType.status, 400);
+  assert.equal(badType.json.error.code, 'invalid_audio_type');
+
+  const badMode = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+    file: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64'),
+    transcript_mode: 'srt',
+  });
+  assert.equal(badMode.status, 400);
+  assert.equal(badMode.json.error.param, 'transcript_mode');
+
+  assert.equal(client.transcribeCalls.length, 0);
+});
+
+test('Gateway reports missing transcribe support when the client has no transcribe method', async (t) => {
+  const client = clientWithoutVoiceSupport();
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+    file: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64'),
+  });
+  assert.equal(response.status, 501);
+  assert.equal(response.json.error.code, 'transcribe_support_unavailable');
+});
+
+test('Gateway transcribes via LabsClient and parses transcript SSE', async (t) => {
+  const upstream = await startFakeLabs(t, {
+    stream: ({ res }) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"type":"text","delta":"你好，"}\r\ndata: {"type":"text","delta":"世界。","finish_reason":"stop"}\r\ndata: [DONE]\r\n');
+    },
+  });
+  const client = new LabsClient({ cookie: TEST_COOKIE, baseURL: upstream.origin, timeout: 5000 });
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  const response = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+    file: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64'),
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.text, '你好，世界。');
+  assert.equal(response.json.model, 'labs-mai-transcribe-2.5');
+
+  const init = upstream.requests.find((item) => item.path.endsWith('/conversations.addAudioPromptAndInitResponse'));
+  assert.equal(init.json[0].audioMimeType, 'audio/wav');
+  assert.equal(init.json[0].audioBase64, WAV_BYTES.toString('base64'));
+
+  const stream = upstream.requests.find((item) => item.path === '/api/chat/stream');
+  assert.equal(stream.json.modelId, 'mai-transcribe-2-5');
+  assert.equal(stream.json.isFirstMessage, true);
+  assert.equal(stream.json.transcribeOptions, undefined);
 });
 
 test('Gateway rejects invalid speech parameters before upstream', async (t) => {

@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createLabsImageTool } from './tool.js'
 import { createLabsVoiceTool } from './voice-tool.js'
+import { createLabsTranscribeTool } from './transcribe-tool.js'
 import { createLabsInspirationTool } from './inspiration-tool.js'
 
 export const name = 'local-labs-image-proxy'
@@ -21,6 +22,7 @@ export const DEFAULT_BASE_URL = 'http://127.0.0.1:8789'
 export const DEFAULT_MODEL = 'labs-mai-image-2.7'
 export const DEFAULT_SIZE = '1024x1024'
 export const DEFAULT_VOICE_MODEL = 'labs-mai-voice-2.1'
+export const DEFAULT_TRANSCRIBE_MODEL = 'labs-mai-transcribe-2.5'
 export const DEFAULT_VOICE = 'en-US-Harper'
 export const DEFAULT_STYLE = 'neutral'
 
@@ -68,6 +70,7 @@ export async function resolveSettings(config = {}) {
   const voiceModel = config.voiceModel ?? env.LABS_VOICE_MODEL ?? DEFAULT_VOICE_MODEL
   const voice = config.voice ?? env.LABS_VOICE ?? DEFAULT_VOICE
   const style = config.style ?? env.LABS_STYLE ?? DEFAULT_STYLE
+  const transcribeModel = config.transcribeModel ?? env.LABS_TRANSCRIBE_MODEL ?? DEFAULT_TRANSCRIBE_MODEL
   return {
     baseUrl,
     apiKey: String(apiKey ?? ''),
@@ -76,6 +79,7 @@ export async function resolveSettings(config = {}) {
     voiceModel: String(voiceModel),
     voice: String(voice),
     style: String(style),
+    transcribeModel: String(transcribeModel),
   }
 }
 
@@ -264,11 +268,53 @@ export async function requestVoice(settings, options, signal) {
   return audio
 }
 
+export async function requestTranscribe(settings, options, signal) {
+  const bytes = options?.bytes
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new Error('没有音频数据')
+  const mimeType = String(options?.mimeType ?? 'audio/wav')
+
+  const headers = { 'content-type': 'application/json' }
+  if (settings.apiKey) headers.authorization = 'Bearer ' + settings.apiKey
+  const body = {
+    model: String(options?.model ?? settings.transcribeModel ?? DEFAULT_TRANSCRIBE_MODEL),
+    file: 'data:' + mimeType + ';base64,' + bytes.toString('base64'),
+  }
+  if (typeof options?.fileName === 'string' && options.fileName.trim() !== '') body.file_name = options.fileName.trim()
+  if (options?.diarize === true) body.diarize = true
+  if (typeof options?.hotwords === 'string' && options.hotwords.trim() !== '') body.hotwords = options.hotwords.trim()
+  if (typeof options?.transcriptMode === 'string' && options.transcriptMode.trim() !== '') body.transcript_mode = options.transcriptMode.trim()
+
+  let response
+  try {
+    response = await fetch(settings.baseUrl + '/v1/audio/transcriptions', {
+      method: 'POST',
+      signal,
+      headers,
+      body: JSON.stringify(body),
+    })
+  } catch {
+    throw new Error('fetch failed')
+  }
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '')
+    throw new Error('HTTP ' + response.status + (detail ? ': ' + detail.slice(0, 200) : ''))
+  }
+  const payload = await response.json().catch(() => ({}))
+  const text = typeof payload?.text === 'string' ? payload.text.trim() : ''
+  if (text === '') throw new Error('没有返回转写文本')
+  return {
+    text,
+    ...(Array.isArray(payload?.segments) && payload.segments.length > 0 ? { segments: payload.segments } : {}),
+    ...(typeof payload?.model === 'string' && payload.model !== '' ? { model: payload.model } : {}),
+  }
+}
+
 export function apply(ctx, config = {}) {
   const mountTools = (toolCtx) => {
     if (!toolCtx?.tools?.register) throw new Error('local-labs-image-proxy: tools service unavailable')
     toolCtx.tools.register(createLabsImageTool(config))
     toolCtx.tools.register(createLabsVoiceTool(config))
+    toolCtx.tools.register(createLabsTranscribeTool(config))
     toolCtx.tools.register(createLabsInspirationTool(config))
   }
   if (typeof ctx.inject !== 'function') {

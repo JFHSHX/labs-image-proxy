@@ -4,12 +4,14 @@ import { ipv4Fetch } from './http-ipv4.js';
 
 import { isClearingCookie, parseCookieJar } from './session.js';
 
-import { DEFAULT_STYLE, DEFAULT_VOICE, DEFAULT_VOICE_MODEL, canonicalModel, resolveModel } from './models.js';
+import { DEFAULT_STYLE, DEFAULT_TRANSCRIBE_MODEL, DEFAULT_VOICE, DEFAULT_VOICE_MODEL, canonicalModel, resolveModel } from './models.js';
 
 const DEFAULT_BASE_URL = 'https://labs.microsoft.ai';
 const DEFAULT_TIMEOUT = 300_000;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_TRANSCRIBE_BYTES = 10 * 1024 * 1024;
+const TRANSCRIBE_TYPES = new Set(['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav']);
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const AUDIO_TYPES = new Set([
   'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/wave',
@@ -50,7 +52,7 @@ function responseMessage(payload) {
 function biometricNotice(detail) {
   const suffix = detail ? ': ' + detail : '';
   return new LabsError(451, 'labs_biometric_notice_required',
-    'MAI Labs requires accepting the biometric notice before processing this attachment. Open MAI Labs in a browser, sign in, upload the reference image, and complete the biometric/consent notice' + suffix,
+    'MAI Labs requires accepting the biometric notice before processing this attachment. Open MAI Labs in a browser, sign in, and complete the consent notice once (for audio uploads, upload any audio file and accept the notice, or run scripts/accept-audio-consent.js with your cookie)' + suffix,
     { type: 'upstream_error' });
 }
 
@@ -636,6 +638,149 @@ export class LabsClient {
 
     return {
       audio: sharedAudio,
+      model: canonicalModel(upstreamModel),
+      ...(requestId ? { requestId } : {}),
+    };
+  }
+
+  async transcribe({ audio, model, diarize, hotwords, transcriptMode } = {}) {
+    if (!this.authenticated()) {
+      throw new LabsError(401, 'authentication_required',
+        'MAI Labs requires sign-in. Set LABS_COOKIE from an authenticated labs.microsoft.ai browser session.');
+    }
+    if (!audio || !Buffer.isBuffer(audio.bytes) || audio.bytes.length === 0) {
+      throw new LabsError(400, 'invalid_audio', 'audio.bytes must be a non-empty buffer');
+    }
+    if (audio.bytes.length > MAX_TRANSCRIBE_BYTES) {
+      throw new LabsError(400, 'audio_too_large', 'Audio exceeds the 10 MiB transcription limit');
+    }
+    const declared = String(audio.mimeType ?? '').trim().toLowerCase();
+    const detected = sniffAudio(audio.bytes);
+    const mimeType = TRANSCRIBE_TYPES.has(declared) ? declared : TRANSCRIBE_TYPES.has(detected) ? detected : '';
+    if (!mimeType) {
+      throw new LabsError(400, 'invalid_audio_type',
+        'Transcription only supports MP3 or WAV audio (audio/mpeg, audio/mp3, audio/wav, audio/x-wav)');
+    }
+    const fileName = String(audio.fileName ?? '').trim() || (mimeType === 'audio/mpeg' ? 'audio.mp3' : 'audio.wav');
+    const upstreamModel = resolveModel(
+      model === undefined || model === null || String(model).trim() === '' ? DEFAULT_TRANSCRIBE_MODEL : model,
+    );
+
+    const title = 'Audio transcription - ' + new Date().toLocaleDateString('en-US');
+    const created = await this.trpc('conversations.create', { title, modelId: upstreamModel });
+    const conversationId = created?.id ?? created?.conversation?.id;
+    if (typeof conversationId !== 'string' || !conversationId) {
+      throw new LabsError(502, 'invalid_conversation_response', 'MAI Labs did not return a conversation id');
+    }
+
+    const initialized = await this.trpc('conversations.addAudioPromptAndInitResponse', {
+      conversationId,
+      modelId: upstreamModel,
+      audioBase64: audio.bytes.toString('base64'),
+      audioMimeType: mimeType,
+      audioFileName: fileName,
+      lastMessageId: null,
+    });
+    const pendingModelMessageId = initialized?.modelMessage?.id ?? initialized?.model_message?.id;
+    if (typeof pendingModelMessageId !== 'string' || !pendingModelMessageId) {
+      throw new LabsError(502, 'invalid_stream_response', 'MAI Labs did not return a pending model message');
+    }
+
+    const transcribeOptions = {};
+    if (diarize === true) transcribeOptions.diarize = true;
+    const hotwordText = String(hotwords ?? '').trim();
+    if (hotwordText !== '') transcribeOptions.hotwords = [...hotwordText].slice(0, 1000).join('');
+    const modeText = String(transcriptMode ?? '').trim().toLowerCase();
+    if (modeText === 'verbatim' || modeText === 'clean') transcribeOptions.transcriptMode = modeText;
+
+    const streamBody = {
+      conversationId,
+      modelId: upstreamModel,
+      pendingModelMessageId,
+      isFirstMessage: true,
+      ...(Object.keys(transcribeOptions).length ? { transcribeOptions } : {}),
+    };
+
+    const { response } = await this.request('/api/chat/stream', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        traceparent: traceparent(),
+      },
+      body: JSON.stringify(streamBody),
+    });
+    if (!response.ok) {
+      const textBody = await response.text();
+      let payload;
+      try { payload = JSON.parse(textBody); } catch { payload = { error: cleanText(textBody) }; }
+      throw mapHttpError(response, payload, 'transcription stream');
+    }
+    if (!response.body) throw new LabsError(502, 'empty_stream', 'MAI Labs returned an empty response stream');
+
+    let text = '';
+    let segments;
+    let richTranscription;
+    let citations;
+    let requestId;
+    let finished = false;
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const consume = (line) => {
+      if (!line.startsWith('data:')) return;
+      const data = line.slice(5).trim();
+      if (!data) return;
+      if (data === '[DONE]') {
+        finished = true;
+        return;
+      }
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      if (event.error) {
+        const rawStatus = event.status ?? event.error?.status ?? 502;
+        const status = Number(rawStatus) || 502;
+        if (status === 451) throw biometricNotice(responseMessage(event.error ?? event));
+        throw new LabsError(status === 401 ? 401 : status === 403 ? 403 : status === 429 ? 429 : 502,
+          event.code || 'labs_stream_error', responseMessage(event) || 'MAI Labs stream returned an error');
+      }
+      requestId ||= event.requestId || event.request_id || event.latestRequestId || undefined;
+      if (Array.isArray(event.transcription_segments)) segments = event.transcription_segments;
+      if (event.rich_transcription && typeof event.rich_transcription === 'object') richTranscription = event.rich_transcription;
+      if (event.citations) citations = event.citations;
+      if (Array.isArray(event.choices)) {
+        const choice = event.choices[0] ?? {};
+        const delta = choice.delta?.content;
+        if (typeof delta === 'string' && delta) text += delta;
+        const annotations = choice.delta?.annotations;
+        if (Array.isArray(annotations) && annotations.length) citations = annotations;
+        if (choice.finish_reason) finished = true;
+        return;
+      }
+      if (typeof event.delta === 'string') {
+        text += event.delta;
+        if (event.finish_reason) finished = true;
+      }
+    };
+
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) consume(line);
+    }
+    buffer += decoder.decode();
+    if (buffer) consume(buffer);
+
+    const finalText = text.trim();
+    if (!finalText && !segments) {
+      throw new LabsError(502, finished ? 'no_transcript_returned' : 'incomplete_stream',
+        finished ? 'MAI Labs completed without returning a transcript' : 'MAI Labs stream ended without a transcript');
+    }
+    return {
+      text: finalText,
+      ...(segments ? { segments } : {}),
+      ...(richTranscription ? { richTranscription } : {}),
+      ...(citations ? { citations } : {}),
       model: canonicalModel(upstreamModel),
       ...(requestId ? { requestId } : {}),
     };
