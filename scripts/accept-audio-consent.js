@@ -30,10 +30,26 @@ if (!cookie) {
 }
 
 const baseURL = (process.env.LABS_BASE_URL || 'https://labs.microsoft.ai').replace(/\/+$/, '');
+
+// The web app sends a W3C traceparent header on every mutating API call;
+// without it the consent POST is rejected with 403.
+function hex(bytes) {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+const traceId = hex(16);
+function traceparent() {
+  return '00-' + traceId + '-' + hex(8) + '-01';
+}
+
 const headers = {
   cookie,
   'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   accept: 'application/json',
+  origin: baseURL,
+  referer: baseURL + '/',
+  traceparent: traceparent(),
 };
 
 const known = new Set(['audio-upload', 'audio-record', 'image-upload']);
@@ -56,7 +72,7 @@ for (const kind of targets) {
     }
     const res = await fetch(baseURL + '/api/biometric-consent', {
       method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json' },
+      headers: { ...headers, 'content-type': 'application/json', traceparent: traceparent() },
       body: JSON.stringify({ kind }),
     });
     if (res.ok) {
