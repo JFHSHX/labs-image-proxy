@@ -177,7 +177,7 @@ GET /api/share/<shareId>
 - `src/labs-client.js` 的 `transcribe({audio, model, diarize, hotwords, transcriptMode})`：校验 ≤10 MiB 且 MIME 属于 `audio/mpeg|audio/mp3|audio/wav|audio/x-wav`（嗅探兜底），走上述三条上游调用，SSE 收集 segments / richTranscription / 增量文本 / 引用，返回 `{text, segments?, richTranscription?, citations?, model, requestId?}`；空结果按 502 `no_transcript_returned` / `incomplete_stream` 区分。
 - 网关 `POST /v1/audio/transcriptions`：multipart（`file` 字段）与 JSON（data URL / 裸 base64 + `file_name`）双形态；`response_format` 支持 `json`（默认）、`verbose_json`（附 segments / rich_transcription / citations）、`text`（纯文本）；模型固定 `labs-mai-transcribe-2.5`。
 - 同意声明不自动代 accept：提供一次性脚本 `scripts/accept-audio-consent.js`（GET 状态 → 需要时 POST 同意，等价网页点「Continue」），由用户自己运行。
-- 2026-12-19 闭环状态：网关→上游全链路已实现并通过离线测试（67/67）；真实转写待用户同意 audio-upload 声明后复测。
+- 2026-12-19 闭环实测：同意 audio-upload 声明后，语音合成生成的 wav 经网关 JSON 接口与 MCP 工具（`mcp/test-transcribe.mjs`）双链路真实转写成功，逐字模式返回与原文一致（"2.1" 按读法转写为 "Two One"）。**注意**：consent POST 必须带 `traceparent` 头（`00-<32hex>-<16hex>-01`）与 origin/referer，否则 403——脚本已内置。
 
 ## 同意与错误处理
 
