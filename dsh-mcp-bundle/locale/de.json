@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Labs-Bilder, Sprache & Transkription (MCP)",
+    "description": "Bindet MAI-Labs-Bildgenerierung, Sprachsynthese und Transkription über einen lokalen stdio-MCP-Server an.",
+    "detail": "docs/DETAIL.md"
+  }
+}

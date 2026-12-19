@@ -1,0 +1,15 @@
+- insert:
+    - id: labs-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: labs
+        transport: stdio
+        command: /usr/local/bin/node
+        args:
+          - PROJECT_ROOT/mcp/server.mjs
+        cwd: PROJECT_ROOT
+        env:
+          PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          HOME: HOME_DIR
+        toolCallTimeoutMs: 240000
+        failOnStartupError: true

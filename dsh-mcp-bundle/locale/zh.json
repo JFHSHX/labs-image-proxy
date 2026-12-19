@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Labs 生图、语音与转写（MCP）",
+    "description": "通过本地 stdio MCP 服务接入 MAI Labs 生图、语音合成与语音转写。",
+    "detail": "docs/DETAIL.md"
+  }
+}

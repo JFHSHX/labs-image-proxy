@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Labs 画像・音声・文字起こし（MCP）",
+    "description": "ローカルの stdio MCP サーバー経由で MAI Labs の画像生成、音声合成、文字起こしを利用します。",
+    "detail": "docs/DETAIL.md"
+  }
+}

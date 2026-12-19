@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Images, voix et transcription Labs (MCP)",
+    "description": "Connecte la génération d'images, la voix et la transcription MAI Labs via un serveur MCP stdio local.",
+    "detail": "docs/DETAIL.md"
+  }
+}
