@@ -23,15 +23,6 @@ export const DEFAULT_SIZE = '1024x1024'
 export const DEFAULT_VOICE_MODEL = 'labs-mai-voice-2.1'
 export const DEFAULT_VOICE = 'en-US-Harper'
 export const DEFAULT_STYLE = 'neutral'
-const RESOLUTION_REQUIREMENT = 'Generate at the highest available pixel resolution and maximum clarity: sharp focus, fine texture and detail, clean edges, no blur, no noise, no compression artifacts, no upscaling.'
-const RESOLUTION_REQUIREMENT_MARKER = 'Resolution requirement: ' + RESOLUTION_REQUIREMENT
-
-export function withResolutionRequirement(prompt) {
-  const text = String(prompt ?? '').trim()
-  if (text === '') return ''
-  if (text.includes(RESOLUTION_REQUIREMENT_MARKER)) return text
-  return text + '\n\n' + RESOLUTION_REQUIREMENT_MARKER
-}
 
 const startScript = path.join(projectDir, 'start.sh')
 const STARTUP_TIMEOUT_MS = 20000
@@ -182,7 +173,7 @@ export async function ensureServiceRunning(settings, signal) {
 }
 
 export async function requestImages(settings, options, signal) {
-  const prompt = withResolutionRequirement(options?.prompt)
+  const prompt = String(options?.prompt ?? '').trim()
   const count = Number(options?.n ?? 1)
   if (prompt === '') throw new Error('prompt 不能为空')
   if (!Number.isInteger(count) || count < 1 || count > 4) throw new Error('n 必须是 1-4 的整数')

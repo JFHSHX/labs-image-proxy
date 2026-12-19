@@ -21,7 +21,7 @@ dsh-go 原生小插件：在手机 App 里调用本机的 [labs-image-proxy](../
 - 参数：`query`（中英文子串，匹配标题/提示词/分类/风格标签，空则抽样）、`category`（精确分类，如 `排版 · 信息图`、`Posters & Typography`）、`source`（all / handraw-style / awesome-gpt-image-2 / baoyu-compose）、`limit`（1-20，默认 8）、`compose`（宝玉五维选择，未填维度随机）。
 - 重新生成数据：`node scripts/build-inspiration-bundle.mjs`（读取 `/sdcard/Download/DSH-Go/dsh-image-gen-inspiration/data/` 下的快照）。
 - 测试：`node --test test/inspiration.test.js`。
-- 出图清晰度：Agent 工具与输入框「出图」都会自动追加最高可用像素 / 最大清晰度要求；上游没有已验证的强制高像素参数，最终像素以上游返回为准。
+- 出图分辨率：提示词原样透传，不追加任何分辨率 / 清晰度要求；上游没有已验证的强制高像素参数，最终像素以上游返回为准。
 
 安装：
 
