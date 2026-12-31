@@ -195,6 +195,10 @@ export class SessionStore {
     this.probe = typeof options.probe === 'function' ? options.probe : null;
     this.log = typeof options.log === 'function' ? options.log : () => {};
     this.now = typeof options.now === 'function' ? options.now : () => Date.now();
+    this.onExpired = typeof options.onExpired === 'function' ? options.onExpired : null;
+    this.refreshCooldownMs = parseCount(options.refreshCooldownMinutes, 10) * 60_000;
+    this._lastRefreshAt = 0;
+    this._refreshing = false;
     this.timers = [];
     this.state = {
       state: 'unknown',
@@ -303,6 +307,17 @@ export class SessionStore {
     this.state.state = nextState;
     this.state.lastCheckedAt = this.now();
     this.state.lastError = result.error ?? null;
+
+    if (nextState === 'expired' && this.onExpired && !this._refreshing
+        && (this.now() - this._lastRefreshAt) >= this.refreshCooldownMs) {
+      this._refreshing = true;
+      this._lastRefreshAt = this.now();
+      this.log({ event: 'auto-refresh-triggered', cooldownMs: this.refreshCooldownMs });
+      Promise.resolve()
+        .then(() => this.onExpired())
+        .catch((error) => this.log({ event: 'auto-refresh-failed', error: message(error) }))
+        .finally(() => { this._refreshing = false; });
+    }
 
     if (result.alive === true && !clearing && !sameCookie(before, after) && this.envFile) {
       const persisted = writeEnvValue(this.envFile, 'LABS_COOKIE', after);

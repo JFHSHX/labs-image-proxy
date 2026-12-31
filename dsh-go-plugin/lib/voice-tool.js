@@ -1,8 +1,9 @@
 import { mkdir, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { ensureServiceRunning, requestVoice, resolveSettings } from './index.js'
 
-const DEFAULT_OUTPUT_DIR = 'OUTPUT_DIR'
+const DEFAULT_OUTPUT_DIR = process.env.LABS_OUTPUT_DIR || path.join(os.homedir(), 'Downloads')
 const MAX_TEXT_CHARS = 8000
 const MAX_FILENAME_CHARS = 80
 
@@ -100,7 +101,7 @@ export function createLabsVoiceTool(config = {}) {
         },
         filename: {
           type: 'string',
-          description: 'Optional audio basename; the audio extension is added automatically. Saved under OUTPUT_DIR by default.',
+          description: 'Optional audio basename; the audio extension is added automatically. Saved under the configured output directory by default.',
           maxLength: MAX_FILENAME_CHARS,
         },
       },

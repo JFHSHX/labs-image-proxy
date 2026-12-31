@@ -8,7 +8,7 @@
 1. 启动本地代理：
 
 ```bash
-cd PROJECT_ROOT
+cd 进入项目根目录
 ./start.sh
 ```
 
@@ -22,13 +22,11 @@ curl -s http://127.0.0.1:8789/healthz
 
 > 用 `labs_voice_generate` 朗读：你好，这是 MAI Voice 2.1 测试。音色 `zh-CN-Mei`，语气 `neutral`，文件名 `labs-voice-guide-test`。
 
-4. 成功后文件默认保存到：
-
-`OUTPUT_DIR/`
+4. 成功后文件默认保存到配置的输出目录（环境变量 `LABS_OUTPUT_DIR`，缺省为个人下载目录）。
 
 返回 Markdown 形如：
 
-`[Labs voice](<OUTPUT_DIR/labs-voice-guide-test.wav>)`
+`[Labs voice](</输出目录/labs-voice-guide-test.wav>)`
 
 音频是文件，不是图片：不要调用 `present_image`。
 
@@ -95,7 +93,7 @@ node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"
 
 | 现象 | 处理 |
 |---|---|
-| `401 authentication_required` | 更新 `PROJECT_ROOT/.env` 里的 `LABS_COOKIE`，然后重启服务 |
+| `401 authentication_required` | 更新 `项目根目录/.env` 里的 `LABS_COOKIE`，然后重启服务 |
 | `403 labs_access_forbidden` | 在浏览器完成登录、法律/年龄或图片同意后重试 |
 | `451 labs_biometric_notice_required` | 先在浏览器完成 biometric/consent notice |
 | `429 rate_limited` | 等待并遵守 `Retry-After`，不要高频重试 |

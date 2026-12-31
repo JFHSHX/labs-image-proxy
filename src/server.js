@@ -141,10 +141,20 @@ function speechParameters(input) {
 const MAX_TRANSCRIBE_AUDIO_BYTES = 10 * 1024 * 1024;
 const TRANSCRIBE_TYPES = new Set(['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav']);
 
+// OpenAI Whisper client apps often hardcode their model name; accept the
+// official OpenAI STT model ids as aliases so such clients work unchanged.
+const OPENAI_TRANSCRIBE_ALIASES = new Map([
+  ['whisper-1', DEFAULT_TRANSCRIBE_MODEL],
+  ['gpt-4o-transcribe', DEFAULT_TRANSCRIBE_MODEL],
+  ['gpt-4o-mini-transcribe', DEFAULT_TRANSCRIBE_MODEL],
+]);
+
 function selectedTranscribeModel(value) {
-  const candidate = value === undefined || value === null || String(value).trim() === ''
+  let candidate = value === undefined || value === null || String(value).trim() === ''
     ? DEFAULT_TRANSCRIBE_MODEL
     : value;
+  const openaiAlias = OPENAI_TRANSCRIBE_ALIASES.get(String(candidate).trim().toLowerCase());
+  if (openaiAlias) candidate = openaiAlias;
   const model = selectedModel(candidate);
   if (!isTranscribeModel(model)) {
     throw badRequest('/v1/audio/transcriptions requires labs-mai-transcribe-2.5', 'model', 'invalid_model');

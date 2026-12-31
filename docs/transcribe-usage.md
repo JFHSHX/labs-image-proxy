@@ -19,7 +19,7 @@
 1. 启动本地网关：
 
 ```bash
-cd PROJECT_ROOT
+cd 进入项目根目录
 ./start.sh
 ```
 
@@ -93,7 +93,7 @@ curl -s -X POST http://127.0.0.1:8789/v1/audio/transcriptions -H "content-type: 
 
 使用示例（直接对 Agent 说）：
 
-> 用 labs_transcribe 转写 DOWNLOADS_DIR/meeting.mp3，开启说话人分离，transcript_mode 用 clean。
+> 用 labs_transcribe 转写 meeting.mp3，开启说话人分离，transcript_mode 用 clean。
 
 ## 7. 限制
 
@@ -106,12 +106,26 @@ curl -s -X POST http://127.0.0.1:8789/v1/audio/transcriptions -H "content-type: 
 | 状态码 | 含义 | 怎么办 |
 |---|---|---|
 | `400` | 音频过大 / 格式不支持 / 缺文件 | 检查格式为 MP3 或 WAV 且 ≤10 MiB；确认传了 `file` 字段 |
-| `401` | Cookie 缺失或失效 | 重新导出 Cookie 写入 `COOKIE_DIR/Cookie.txt`（网关自动读取），或运行 `node scripts/refresh-cookie.js <文件>` |
+| `401` | Cookie 缺失或失效 | 重新导出 Cookie 写入 `Cookie.txt`（网关自动读取），或运行 `node scripts/refresh-cookie.js <文件>` |
 | `429` | 上游限流 | 遵守响应里的 `Retry-After`，不要高频重试 |
 | `451` | 生物识别声明未确认 | 先在浏览器完成相应确认，网关不会代你接受 |
 | `502` | 上游错误 | 稍后重试 |
 
-## 9. 与 OpenAI Whisper API 的差异
+## 9. 接入 OpenAI 兼容客户端（语音输入）
+
+本接口就是 OpenAI 语音转写接口的本地替身。任何支持「自定义 OpenAI Base URL」的语音输入 / 听写 / 转写应用，都可以直接把本网关当 Whisper 用，无需改代码：
+
+| 配置项 | 填什么 |
+|---|---|
+| Base URL | `http://127.0.0.1:8789/v1`（仅本机；其他设备需同网段并把 `.env` 的 `ADDR` 改为 `0.0.0.0`，注意安全） |
+| 转写端点 | `POST /v1/audio/transcriptions`（multipart，`file` 字段） |
+| 模型名 | `labs-mai-transcribe-2.5`；也接受 OpenAI 官方名 `whisper-1`、`gpt-4o-transcribe`、`gpt-4o-mini-transcribe`（自动映射，写死模型名的 App 无需改） |
+| API Key | 随意；`.env` 里 `PROXY_API_KEY` 留空时不鉴权，填了则要一致 |
+
+- OpenAI SDK 会多发的 `language`、`temperature` 等字段会被安全忽略；`response_format` 支持 `json`（默认）/`verbose_json`/`text`，暂不支持 `srt`/`vtt` 字幕格式。
+- 首次使用需同意一次语音生物识别声明（见第 2 节快速开始之后的说明，或运行 `node scripts/accept-audio-consent.js`）。
+
+## 10. 与 OpenAI Whisper API 的差异
 
 兼容的部分：multipart 的 `file` 字段上传、JSON 请求体、`model` 与 `response_format` 等参数名，整体用法与 Whisper API 一致，现成的 Whisper 风格客户端代码基本可以直接对接。
 

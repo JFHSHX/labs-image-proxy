@@ -1,8 +1,9 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import os from 'node:os'
 import { ensureServiceRunning, requestImages, resolveSettings } from './index.js'
 
-const DEFAULT_OUTPUT_DIR = 'OUTPUT_DIR'
+const DEFAULT_OUTPUT_DIR = process.env.LABS_OUTPUT_DIR || path.join(os.homedir(), 'Downloads')
 const MAX_PROMPT_CHARS = 4000
 const MAX_FILENAME_CHARS = 80
 const MAX_REFERENCE_IMAGES = 4
@@ -154,7 +155,7 @@ export function createLabsImageTool(config = {}) {
         },
         filename: {
           type: 'string',
-          description: 'Optional PNG basename; multiple images are numbered automatically. Saved under OUTPUT_DIR by default.',
+          description: 'Optional PNG basename; multiple images are numbered automatically. Saved under the configured output directory by default.',
           maxLength: MAX_FILENAME_CHARS,
         },
         image: {

@@ -254,6 +254,23 @@ test('Gateway rejects invalid transcription parameters', async (t) => {
   assert.equal(client.transcribeCalls.length, 0);
 });
 
+test('Gateway accepts OpenAI whisper model aliases for transcription', async (t) => {
+  const client = fakeClient();
+  const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));
+
+  for (const model of ['whisper-1', 'gpt-4o-transcribe', 'gpt-4o-mini-transcribe']) {
+    const response = await gatewayRequest(gateway.origin, '/v1/audio/transcriptions', {
+      file: 'data:audio/wav;base64,' + WAV_BYTES.toString('base64'),
+      model,
+      language: 'zh',
+      temperature: 0,
+    });
+    assert.equal(response.status, 200, model);
+    assert.equal(response.json.text, '你好，世界。');
+    assert.equal(client.transcribeCalls.at(-1).model, 'mai-transcribe-2-5');
+  }
+});
+
 test('Gateway reports missing transcribe support when the client has no transcribe method', async (t) => {
   const client = clientWithoutVoiceSupport();
   const gateway = await listenServer(t, createGateway({ client, apiKey: TEST_API_KEY }));

@@ -1,5 +1,7 @@
 import fs from 'node:fs'
-const dir = 'OUTPUT_DIR/dsh-image-gen-inspiration/data'
+import path from 'node:path'
+import os from 'node:os'
+const dir = process.env.INSPIRATION_DATA_DIR || path.join(os.homedir(), 'Downloads', 'dsh-image-gen-inspiration', 'data')
 for (const f of ['handraw-style.json', 'awesome-gpt-image-2.json', 'baoyu-compose.json']) {
   const file = dir + '/' + f
   const j = JSON.parse(fs.readFileSync(file, 'utf8'))

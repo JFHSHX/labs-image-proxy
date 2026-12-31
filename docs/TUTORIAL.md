@@ -105,20 +105,14 @@ npm i @modelcontextprotocol/server
 
 ### 6.2 把 Cookie 交给网关
 
-两种方式，任选其一。
+网关从一个「Cookie 源文件」自动读取：默认是项目根目录的 `Cookie.txt`（也可以在 `.env` 里用 `LABS_COOKIE_SOURCES` 指定其他路径，支持分号/逗号分隔多个）。两种方式，任选其一。
 
-**方式 A（推荐，自动保活）**：把完整 Cookie 存到 `COOKIE_DIR/Cookie.txt`：
+**方式 A（推荐，自动保活）**：用任意文本编辑器把复制的 Cookie 完整粘贴进项目根目录的 `Cookie.txt` 并保存（不要带引号、不要有多余换行）。网关启动后会自动读取这个文件并做保活探测，之后 Cookie 更新也不需要重启。
 
-```bash
-mkdir -p COOKIE_DIR
-```
-
-然后用任意文本编辑器把复制的 Cookie 完整粘贴进 `COOKIE_DIR/Cookie.txt` 并保存（不要带引号、不要有多余换行）。网关启动后会自动读取这个文件并做保活探测，之后 Cookie 更新也不需要重启。
-
-**方式 B（手动推送）**：Cookie 已经放在某个文件里（例如 `COOKIE_DIR/Cookie.txt`）时，运行：
+**方式 B（手动推送）**：Cookie 已经放在某个文件里时，运行：
 
 ```bash
-node scripts/refresh-cookie.js COOKIE_DIR/Cookie.txt
+node scripts/refresh-cookie.js <你的Cookie文件>
 ```
 
 也可以直接在项目的 `.env` 文件里写 `LABS_COOKIE=<你的Cookie>`（没有 `.env` 时，可复制 `.env.example` 改名为 `.env` 再填）。
@@ -128,7 +122,50 @@ node scripts/refresh-cookie.js COOKIE_DIR/Cookie.txt
 - Cookie 相当于你的 Labs 账号凭据：**绝不提交 Git、绝不发到聊天里、绝不给别人看**。
 - 本教程所有示例都用 `<你的Cookie>` 占位；实际使用时替换成真实内容，但别泄露。
 
-✅ **怎么算成功**：`COOKIE_DIR/Cookie.txt` 已存在，里面是一整行长字符串（Cookie 请求头的完整内容）。这个文件不要截图、不要发给任何人。
+✅ **怎么算成功**：`Cookie.txt` 已存在，里面是一整行长字符串（Cookie 请求头的完整内容）。这个文件不要截图、不要发给任何人。
+
+### 6.4 Cookie 自动续期（进阶，一次配置）
+
+Cookie 大约 8 小时过期一次。配置自动续期后，网关会在过期时自动用**无头静默 SSO** 刷新，从此不用再手动导出 Cookie。
+
+**原理**：先用 VNC 做一次有头登录（密码/验证码由你亲手输入），把长效的微软账号会话（MSA cookie，可用数月）存进本机浏览器 profile `~/.labs-vnc-profile`。之后网关每 20 分钟探测，发现 Cookie 过期就自动运行 `scripts/labs-session-refresh.js`：用该 profile 在无头浏览器里完成静默 SSO，拿到新 `AppServiceAuthSession`、用 `/.auth/me` 验证后写回 Cookie 源文件，网关随即自动接管。
+
+**依赖**：
+
+```bash
+npm i                             # 会装上 playwright（devDependency，网关本体仍零依赖）
+npx playwright install chromium   # 或在 .env 里用 LABS_CHROMIUM_PATH 指定已有浏览器
+```
+
+**一次性配置**（需要虚拟显示 + 一个 VNC 客户端，如手机上的 AVNC）：
+
+```bash
+# 1. 安装工具（Ubuntu/Debian）
+sudo apt-get install -y xvfb x11vnc openbox
+
+# 2. 启动虚拟显示、窗口管理器、VNC 服务（先按提示设置 VNC 密码，最多 8 位）
+Xvfb :99 -screen 0 1280x800x24 &
+DISPLAY=:99 openbox &
+x11vnc -storepasswd ~/.vncpass
+DISPLAY=:99 x11vnc -display :99 -localhost -forever -shared -noshm -rfbauth ~/.vncpass &
+
+# 3. 启动有头浏览器并停在登录页（最长等 6 分钟）
+node scripts/vnc-login.js
+```
+
+4. 用 VNC 客户端连接 `127.0.0.1:5900`（输入上一步的 VNC 密码），会看到 Chromium 窗口停在微软登录页。
+5. 在窗口里**亲手**登录：邮箱/密码、可能的验证码，遇到「Stay signed in?」选保留。
+6. 登录跳回后脚本自动抓取新 Cookie 写入 Cookie 源文件，网关 15 秒内接管。随后可以关掉 VNC 并停掉 `x11vnc`/`Xvfb`。
+
+**之后全自动**：约 8 小时一次的 Cookie 续期不再需要任何操作。想关闭：`.env` 里设 `LABS_AUTO_REFRESH=0` 后重启网关。
+
+**唯一需要再人管的**：MSA 长效会话到期（罕见，数月量级）——重跑一次 `node scripts/vnc-login.js` 再 VNC 登录一遍即可。
+
+**安全说明**：
+
+- 全程**不截图、不记录密码**，只保存会话 Cookie。
+- `~/.labs-vnc-profile` 内含账号会话凭据：目录权限 `700`，**绝不提交 Git**。
+- VNC 服务只绑定 `-localhost`（不暴露局域网），登录完成后建议停掉。
 
 ## 7. 第 4 步：启动网关
 
@@ -262,7 +299,7 @@ node -e 'const fs=require("fs");const b=fs.readFileSync("/tmp/test.wav").toStrin
 
 | 工具 | 用途 |
 |---|---|
-| `labs_image_generate` | 生图（文生图 / 最多 4 张参考图生图），PNG 保存到 `OUTPUT_DIR` |
+| `labs_image_generate` | 生图（文生图 / 最多 4 张参考图生图），PNG 保存到配置的输出目录（环境变量 `LABS_OUTPUT_DIR`） |
 | `labs_voice_generate` | 文本转语音，音频保存到同一目录 |
 | `labs_transcribe` | 语音转文字（传本地 mp3/wav 路径），返回转写文本 |
 | `labs_find_inspiration` | 检索本地生图灵感库 |
@@ -274,7 +311,7 @@ node -e 'const fs=require("fs");const b=fs.readFileSync("/tmp/test.wav").toStrin
 
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
-| `401`（authentication_required） | Cookie 缺失或过期 | 按第 3 步重新导出 Cookie，写入 `COOKIE_DIR/Cookie.txt`（网关会自动读取），或运行 `node scripts/refresh-cookie.js <文件>` |
+| `401`（authentication_required） | Cookie 缺失或过期 | 按第 3 步重新导出 Cookie，写入 `Cookie.txt`（网关会自动读取），或运行 `node scripts/refresh-cookie.js <文件>` |
 | `429`（rate_limited） | 上游限流，或当天配额用完 | 遵守响应里的 `Retry-After`；生图配额为每用户 20 张 / 每 IP 60 张每天（2.7），40 / 120（flash），用完明天再来 |
 | `451` | 生物识别声明未确认 | 先在浏览器里完成相应确认，网关不会代你接受 |
 | `502` | 上游错误 | 稍后重试 |

@@ -21,7 +21,7 @@ const INSTRUCTIONS =
   'labs_voice_generate creates speech audio, labs_transcribe converts speech audio ' +
   '(MP3/WAV) to text, labs_find_inspiration searches a local ' +
   'prompt-inspiration library, and labs_status reports backend health. ' +
-  'Generated files are saved under OUTPUT_DIR and returned as Markdown file links. ' +
+  'Generated files are returned as Markdown file links, saved under the configured output directory. ' +
   'The gateway starts automatically on first use; if it reports a missing cookie, ask the user to refresh it.'
 
 // Descriptions were written for the native dsh-go chat; adapt host-specific wording for MCP.

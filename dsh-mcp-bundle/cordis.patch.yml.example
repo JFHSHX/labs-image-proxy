@@ -1,0 +1,19 @@
+# Template — run mcp/make-bundle.sh on your machine to generate the real version
+# (the generated file contains machine-specific paths; do not commit it).
+# 模板：先在本机运行 mcp/make-bundle.sh 生成真实路径版本再安装；生成文件含本机路径，勿提交。
+- insert:
+    - id: labs-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: labs
+        transport: stdio
+        command: node
+        args:
+          - <REPO_ROOT>/mcp/server.mjs
+        cwd: <REPO_ROOT>
+        env:
+          PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          HOME: <HOME>
+          LABS_OUTPUT_DIR: <OUTPUT_DIR>
+        toolCallTimeoutMs: 240000
+        failOnStartupError: true

@@ -1,11 +1,13 @@
 // Build dsh-go-plugin/lib/data/inspiration.json from the extracted dsh-image-gen snapshots.
-// Source of truth: OUTPUT_DIR/dsh-image-gen-inspiration/data/*.json
+// Source of truth: the extracted dsh-image-gen snapshot directory (INSPIRATION_DATA_DIR/*.json)
 // (see the extraction report in that directory).
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
+import { fileURLToPath } from 'node:url'
 
-const SRC = 'OUTPUT_DIR/dsh-image-gen-inspiration/data'
-const OUT = path.resolve('PROJECT_ROOT/dsh-go-plugin/lib/data/inspiration.json')
+const SRC = process.env.INSPIRATION_DATA_DIR || path.join(os.homedir(), 'Downloads', 'dsh-image-gen-inspiration', 'data')
+const OUT = path.resolve(fileURLToPath(import.meta.url), '../../dsh-go-plugin/lib/data/inspiration.json')
 
 function cleanCase(item, withUrl) {
   const result = {

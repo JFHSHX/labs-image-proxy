@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const { LATEST_PROTOCOL_VERSION } = await import('@modelcontextprotocol/server')
 
-const audioFile = process.argv[2] || 'OUTPUT_DIR/labs-voice-mcp-test.wav'
+const audioFile = process.argv[2]
+if (!audioFile) {
+  console.error('usage: node mcp/test-transcribe.mjs <path/to/audio.wav|mp3>')
+  process.exit(1)
+}
 
 const child = spawn(process.execPath, [path.join(here, 'server.mjs')], {
   cwd: path.resolve(here, '..'),

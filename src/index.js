@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { LabsClient } from './labs-client.js';
@@ -69,6 +70,20 @@ export function startGateway(env = process.env) {
     pollSeconds: parseEnvCount(env.LABS_SESSION_POLL_SECONDS, 15, 'LABS_SESSION_POLL_SECONDS'),
     keepAliveMinutes: parseEnvCount(env.LABS_KEEPALIVE_MINUTES, 20, 'LABS_KEEPALIVE_MINUTES'),
     log: (entry) => console.log('[session] ' + JSON.stringify(entry)),
+    onExpired: (env.LABS_AUTO_REFRESH ?? '1') !== '0' ? () => {
+      try {
+        const repoRoot = join(fileURLToPath(import.meta.url), '..', '..');
+        const child = spawn(process.execPath, [join(repoRoot, 'scripts', 'labs-session-refresh.js')], {
+          detached: true,
+          stdio: 'ignore',
+          cwd: repoRoot,
+          env: process.env,
+        });
+        child.unref();
+      } catch {
+        // fire-and-forget: never let refresh spawning affect the gateway
+      }
+    } : null,
   });
 
   const server = createGateway({ client, apiKey: env.PROXY_API_KEY ?? '', session });

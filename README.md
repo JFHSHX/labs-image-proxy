@@ -146,7 +146,7 @@ node -e 'fetch("http://127.0.0.1:8789/v1/audio/speech",{method:"POST",headers:{"
 语音转文字示例（用前面语音合成生成的 wav 作输入）：
 
 ```bash
-node -e 'const fs=require("fs");const b=fs.readFileSync("OUTPUT_DIR/labs-voice-mcp-test.wav").toString("base64");fetch("http://127.0.0.1:8789/v1/audio/transcriptions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({file:"data:audio/wav;base64,"+b,file_name:"test.wav"})}).then(r=>r.json()).then(console.log)'
+node -e 'const fs=require("fs");const b=fs.readFileSync("你的测试音频.wav").toString("base64");fetch("http://127.0.0.1:8789/v1/audio/transcriptions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({file:"data:audio/wav;base64,"+b,file_name:"test.wav"})}).then(r=>r.json()).then(console.log)'
 ```
 
 完整使用文档见 [MAI-Transcribe-2.5 使用指南](docs/transcribe-usage.md) 与 [零基础教程](docs/TUTORIAL.md)。
@@ -186,7 +186,7 @@ DSH App 通过 stdio MCP 服务接入本代理：`mcp/server.mjs` 复用 `dsh-go
 
 | 工具 | 说明 |
 |---|---|
-| `labs_image_generate` | 文生图 / 参考图生图（最多 4 张参考图），PNG 保存到 `OUTPUT_DIR` |
+| `labs_image_generate` | 文生图 / 参考图生图（最多 4 张参考图），PNG 保存到配置的输出目录（环境变量 `LABS_OUTPUT_DIR`） |
 | `labs_voice_generate` | 文本转语音（MAI-Voice-2.1），音频保存到同一目录 |
 | `labs_transcribe` | 语音转文字（MAI-Transcribe-2.5），传入本地 MP3/WAV 路径（≤10 MiB），返回转写文本 |
 | `labs_find_inspiration` | 本地灵感库检索（435 手绘风格 + 541 GPT Image 2 案例 + 封面合成器） |
@@ -194,7 +194,7 @@ DSH App 通过 stdio MCP 服务接入本代理：`mcp/server.mjs` 复用 `dsh-go
 
 - `dsh-mcp-bundle/` 是 Cordis bundle `@local/labs-mcp`，通过官方 `@deepseek-ai/dsh-mcp-client` 以 stdio 拉起服务；已装入 web profile（`link:` 指向本目录），安装即生效，无需重启。重建 bundle：`bash mcp/make-bundle.sh`。
 - 首次调用工具时自动执行 `./start.sh` 拉起网关（`127.0.0.1:8789`）。
-- Cookie 过期时：浏览器重新登录 labs.microsoft.ai 并导出 Cookie 到 `COOKIE_DIR/Cookie.txt`（网关自动读取），或运行 `node scripts/refresh-cookie.js <导出文件>`。
+- Cookie 续期：配置自动续期后（一次 VNC 有头登录，见 [TUTORIAL](docs/TUTORIAL.md) 6.4 节），网关过期时自动无头静默 SSO 刷新，无需手动处理；手动兜底：浏览器重新登录 labs.microsoft.ai 并导出 Cookie 到 `Cookie.txt`（网关自动读取），或运行 `node scripts/refresh-cookie.js <导出文件>`。
 - 转写工具首次使用前需同意一次语音生物识别声明：`node scripts/accept-audio-consent.js`（或在网页上传任意音频并点「继续」）。
 - MCP 服务依赖 `@modelcontextprotocol/server`（node_modules 已装 2.2.0，未写入 package.json；缺失时 `npm i @modelcontextprotocol/server`）。网关本身仍零依赖。
 - 工具参数与返回值的完整说明见 [dsh-go-plugin/README.md](dsh-go-plugin/README.md)。
@@ -214,12 +214,12 @@ DSH App 通过 stdio MCP 服务接入本代理：`mcp/server.mjs` 复用 `dsh-go
 安装：
 
 ```bash
-dsh plugin --profile web add PROJECT_ROOT/dsh-go-plugin
+dsh plugin --profile web add <项目绝对路径>/dsh-go-plugin
 ```
 
 插件默认走 `http://127.0.0.1:8789`。点「出图」时如果服务没启动，插件会自动执行 `./start.sh` 拉起服务；20 秒内没起来会提示启动失败。它会读取本项目的 `.env` 获取 `PROXY_API_KEY`；没有该文件时，只显示服务未配置的提示。生成的图片保存在 `dsh-go-plugin/assets/labs-latest.png`，该文件默认不入 Git。
 
-Agent 工具调用示例：让 Agent “用 labs_image_generate 生成一只站在枝头上的彩色小鸟，16:9，n=1”。用户消息附带参考图时，必须让 Agent 读取消息中的参考图并用 `image` 传入单张，或用 `images` 数组传入多张（最多 4 张），不要只发文字提示词。工具默认把 PNG 保存到 `OUTPUT_DIR/`，成功后的 `paths` 需要传给 `present_image`。插件源码改动后，需要在 App 的「引擎」页重启引擎。
+Agent 工具调用示例：让 Agent “用 labs_image_generate 生成一只站在枝头上的彩色小鸟，16:9，n=1”。用户消息附带参考图时，必须让 Agent 读取消息中的参考图并用 `image` 传入单张，或用 `images` 数组传入多张（最多 4 张），不要只发文字提示词。工具默认把 PNG 保存到配置的输出目录（环境变量 `LABS_OUTPUT_DIR`，缺省为个人下载目录），成功后的 `paths` 需要传给 `present_image`。插件源码改动后，需要在 App 的「引擎」页重启引擎。
 
 ## 范围
 
