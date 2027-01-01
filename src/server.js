@@ -21,6 +21,7 @@ import {
 } from './http-utils.js';
 
 import { cookieMetadata } from './session.js';
+import { serveStudio } from './studio.js';
 
 export { DEFAULT_MODEL, normalizeModel };
 
@@ -686,6 +687,8 @@ async function handleRequest(req, res, client, expectedApiKey, session) {
     });
     return;
   }
+
+  if (await serveStudio(req, res, pathname)) return;
 
   authorize(req, expectedApiKey);
 

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fdfbf7">
+  <title>Labs Studio · 图像生成</title>
+  <link rel="icon" href="/studio/logo.svg">
+  <link rel="stylesheet" href="/studio/studio.css">
+  <link rel="preload" as="image" href="/studio/art/landscape.webp">
+  <link rel="preload" as="font" type="font/woff2" href="/studio/heading.woff2" crossorigin>
+  <script type="module" src="/studio/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="topbar">
+      <a class="brand" href="#/image"><img src="/studio/logo.svg" width="35" height="35" alt="">Labs Studio</a>
+      <nav aria-label="创作工具">
+        <a href="#/image" aria-current="page"><svg aria-hidden="true"><use href="/studio/icons.svg#image"/></svg>图像生成</a>
+        <a href="#/transcribe"><svg aria-hidden="true"><use href="/studio/icons.svg#mic"/></svg>语音输入</a>
+        <a href="#/speech"><svg aria-hidden="true"><use href="/studio/icons.svg#wave"/></svg>语音生成</a>
+      </nav>
+      <div class="actions">
+        <button id="open-history" aria-label="创作历史" title="创作历史"><svg aria-hidden="true"><use href="/studio/icons.svg#history"/></svg><span>创作历史</span></button>
+        <button id="open-settings" class="icon-button" aria-label="连接设置" title="连接设置"><svg aria-hidden="true"><use href="/studio/icons.svg#settings"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="heading">
+      <div class="landscape"></div>
+      <h1 id="heading">绘出你的想象</h1>
+      <div class="workspace">
+        <form class="composer" id="image">
+          <div class="input-area">
+            <textarea id="prompt" aria-label="图像提示词" maxlength="32000" rows="3"
+              placeholder="描述你想生成的画面，或上传参考图…"></textarea>
+            <button class="icon-button" id="surprise" type="button" title="随机提示词" aria-label="随机提示词"><svg aria-hidden="true"><use href="/studio/icons.svg#dice"/></svg></button>
+          </div>
+          <div id="references"></div>
+          <div class="controls">
+            <div class="options">
+              <input type="file" id="images" accept="image/png,image/jpeg,image/webp" multiple hidden>
+              <button type="button" class="chip" id="add-image" title="最多 4 张 JPG、PNG 或 WebP 图片"><svg aria-hidden="true"><use href="/studio/icons.svg#reference"/></svg>参考图</button>
+              <label class="chip">
+                <svg aria-hidden="true"><use href="/studio/icons.svg#layers"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg>
+                <select id="model" aria-label="图像模型">
+                  <option value="labs-mai-image-2.7">MAI Image 2.7</option>
+                  <option value="labs-mai-image-2.7-flash">MAI Image 2.7 Flash</option>
+                </select>
+              </label>
+              <label class="chip">
+                <svg aria-hidden="true"><use href="/studio/icons.svg#square"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg>
+                <select id="size" aria-label="图片比例">
+                  <option>1:1</option><option>4:3</option><option>3:4</option><option>16:9</option><option>9:16</option>
+                </select>
+              </label>
+              <label class="chip" title="单次任务最多取回的图片数量">
+                <svg aria-hidden="true"><use href="/studio/icons.svg#copy"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg>
+                <select id="count" aria-label="图片数量">
+                  <option value="1">1 张</option><option value="2">2 张</option>
+                  <option value="3">3 张</option><option value="4">4 张</option>
+                </select>
+              </label>
+            </div>
+            <div class="submit-row">
+              <button type="button" class="icon-button dictate" aria-label="语音输入提示词" title="语音输入提示词"><svg aria-hidden="true"><use href="/studio/icons.svg#mic"/></svg></button>
+              <button class="primary" type="submit" title="Ctrl / ⌘ + Enter"><svg aria-hidden="true"><use href="/studio/icons.svg#spark"/></svg>生成图像</button>
+            </div>
+          </div>
+        </form>
+        <form class="composer" id="transcribe" hidden>
+          <div id="audio-input">
+            <input type="file" id="audio" accept=".wav,.mp3,audio/mpeg,audio/wav" hidden>
+            <button id="pick-audio" type="button"><svg aria-hidden="true"><use href="/studio/icons.svg#upload"/></svg>上传音频</button>
+            <span class="separator">或</span>
+            <button id="record" type="button"><svg aria-hidden="true"><use href="/studio/icons.svg#mic"/></svg>开始录音</button>
+            <small>可拖入 MP3、WAV 文件，最大 10 MB</small>
+          </div>
+          <div id="audio-selected" hidden>
+            <div class="file-name"><svg aria-hidden="true"><use href="/studio/icons.svg#wave"/></svg><span></span></div>
+            <audio controls preload="metadata" aria-label="待转写的音频"></audio>
+            <button type="button" id="remove-audio" class="icon-button" aria-label="移除音频" title="移除音频"><svg aria-hidden="true"><use href="/studio/icons.svg#x"/></svg></button>
+          </div>
+          <div class="controls">
+            <div class="options">
+              <label class="chip">
+                <svg aria-hidden="true"><use href="/studio/icons.svg#text"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg>
+                <select id="mode" aria-label="转写模式">
+                  <option value="verbatim">逐字转写</option><option value="clean">整理文本</option>
+                </select>
+              </label>
+              <label class="chip"><input type="checkbox" id="diarize">区分说话人</label>
+              <button class="chip" type="button" id="toggle-hotwords" aria-expanded="false" aria-controls="hotwords">识别热词<svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg></button>
+            </div>
+            <button class="primary" type="submit"><svg aria-hidden="true"><use href="/studio/icons.svg#wave"/></svg>开始转写</button>
+          </div>
+          <textarea id="hotwords" hidden rows="2" maxlength="1000" aria-label="识别热词" placeholder="输入人名、术语等，用逗号分隔"></textarea>
+        </form>
+        <form class="composer" id="speech" hidden>
+          <div class="input-area">
+            <textarea maxlength="32000" id="script" rows="4" aria-label="朗读文本"
+              placeholder="输入或粘贴想要朗读的文字…"></textarea>
+            <small id="length">0 / 32000</small>
+          </div>
+          <div class="controls">
+            <div class="options">
+              <label class="chip"><svg aria-hidden="true"><use href="/studio/icons.svg#globe"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg><select id="language" aria-label="语言"></select></label>
+              <label class="chip"><svg aria-hidden="true"><use href="/studio/icons.svg#user"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg><select id="voice" aria-label="音色"></select></label>
+              <label class="chip"><svg aria-hidden="true"><use href="/studio/icons.svg#face"/></svg><span></span><svg aria-hidden="true"><use href="/studio/icons.svg#down"/></svg><select id="style" aria-label="语气"></select></label>
+            </div>
+            <div class="submit-row">
+              <button type="button" class="icon-button dictate" aria-label="语音输入朗读文本" title="语音输入朗读文本"><svg aria-hidden="true"><use href="/studio/icons.svg#mic"/></svg></button>
+              <button class="primary" type="submit" title="Ctrl / ⌘ + Enter"><svg aria-hidden="true"><use href="/studio/icons.svg#wave"/></svg>生成语音</button>
+            </div>
+          </div>
+        </form>
+        <div id="feedback" role="status" hidden></div>
+      </div>
+    </section>
+
+    <div class="content">
+      <section id="output" class="result" aria-labelledby="output-title" hidden>
+        <div class="section-header">
+          <h2 id="output-title">生成结果</h2>
+          <button class="icon-button" id="close-output" aria-label="收起结果" title="收起结果"><svg aria-hidden="true"><use href="/studio/icons.svg#x"/></svg></button>
+        </div>
+        <div id="results"></div>
+      </section>
+      <section id="gallery" aria-labelledby="gallery-heading">
+        <div class="section-header">
+          <h2 id="gallery-heading">灵感画廊</h2>
+          <div id="filters" role="group" aria-label="画廊分类"></div>
+          <button id="shuffle"><svg aria-hidden="true"><use href="/studio/icons.svg#refresh"/></svg>换一批</button>
+        </div>
+        <div id="art" class="grid"></div>
+      </section>
+      <section id="reading" aria-labelledby="reading-heading" hidden>
+        <div class="section-header"><h2 id="reading-heading">朗读示例</h2></div>
+        <div id="passages" class="grid"></div>
+      </section>
+      <section id="transcript" aria-labelledby="transcript-heading" hidden>
+        <div class="section-header">
+          <h2 id="transcript-heading">转写文本</h2>
+          <div class="text-tools">
+            <button id="copy-text"><svg aria-hidden="true"><use href="/studio/icons.svg#copy"/></svg>复制</button>
+            <button id="download-text"><svg aria-hidden="true"><use href="/studio/icons.svg#download"/></svg>下载</button>
+          </div>
+        </div>
+        <div class="transcript-body">
+          <textarea id="transcript-text" rows="7" aria-label="转写文本" placeholder="转写结果会显示在这里，可直接编辑…"></textarea>
+          <div class="text-tools">
+            <button id="to-image"><svg aria-hidden="true"><use href="/studio/icons.svg#image"/></svg>用于生图</button>
+            <button id="to-speech"><svg aria-hidden="true"><use href="/studio/icons.svg#wave"/></svg>用于配音</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="preview" aria-labelledby="preview-title">
+    <button class="icon-button close" aria-label="关闭预览"><svg aria-hidden="true"><use href="/studio/icons.svg#x"/></svg></button>
+    <img id="preview-image" alt="">
+    <div class="details">
+      <h2 id="preview-title"></h2>
+      <p id="preview-prompt"></p>
+      <div class="dialog-buttons">
+        <button id="use-reference" class="chip"><svg aria-hidden="true"><use href="/studio/icons.svg#reference"/></svg>用作参考图</button>
+        <button id="use-prompt" class="primary"><svg aria-hidden="true"><use href="/studio/icons.svg#up-right"/></svg>使用提示词</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <button class="icon-button close" title="关闭" aria-label="关闭设置"><svg aria-hidden="true"><use href="/studio/icons.svg#x"/></svg></button>
+    <h2 id="settings-title">连接设置</h2>
+    <form id="connection" autocomplete="off">
+      <label for="key">代理 API 密钥</label>
+      <input type="password" id="key" placeholder="网关未启用 PROXY_API_KEY 时留空" autocomplete="off">
+      <small>密钥仅在当前浏览器标签页中使用。</small>
+      <div class="connection-status">
+        <strong>MAI Labs 登录状态</strong><button type="button" id="recheck"><svg aria-hidden="true"><use href="/studio/icons.svg#refresh"/></svg><span></span></button>
+      </div>
+      <p>登录 <a href="https://labs.microsoft.ai/" target="_blank" rel="noopener noreferrer">MAI Labs ↗</a> 后，在浏览器开发者工具的「网络」中找到 labs.microsoft.ai 请求，复制完整的 Cookie 请求头值。</p>
+      <details id="local-login">
+        <summary>从此处更新本机登录</summary>
+        <input type="password" id="cookie" aria-label="Labs Cookie" autocomplete="off" placeholder="粘贴 Cookie 值">
+        <small>保存时写入本机网关的 .env 并立即生效。</small>
+      </details>
+      <p id="server-login" hidden>将值填入网关项目 <code>.env</code> 的 <code>LABS_COOKIE</code> 并重启网关。</p>
+      <p class="note">首次上传音频时，请先在 MAI Labs 完成语音声明确认。图像与语音合成可能会创建可通过链接访问的分享文件。</p>
+      <div id="connection-error" role="alert"></div>
+      <div class="dialog-buttons"><button type="submit" class="primary">保存连接设置</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="history" aria-labelledby="history-heading">
+    <button class="icon-button close" aria-label="关闭创作历史"><svg aria-hidden="true"><use href="/studio/icons.svg#x"/></svg></button>
+    <h2 id="history-heading">创作历史</h2>
+    <p>最近 20 次创作保存在此浏览器中。</p>
+    <div id="entries"></div>
+  </dialog>
+
+  <dialog id="recorder" aria-labelledby="record-title">
+    <button class="icon-button close" aria-label="取消录音"><svg aria-hidden="true"><use href="/studio/icons.svg#x"/></svg></button>
+    <div class="mic-bubble"><svg aria-hidden="true"><use href="/studio/icons.svg#mic"/></svg></div>
+    <h2 id="record-title">等待麦克风授权</h2>
+    <div id="timer">00:00</div>
+    <small>最长录音 5 分钟</small>
+    <div class="dialog-buttons">
+      <button class="chip close">取消</button>
+      <button class="primary" id="finish" disabled>完成录音</button>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
